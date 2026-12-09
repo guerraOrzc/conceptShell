@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 3: referencias y dónde se va el tiempo</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Referencias y dónde se va el tiempo</h1>
+<p><em>Lección 3 · 20 a 25 minutos</em></p>
+
+<p>En la <a href="0002-mide-antes-de-optimizar.html">lección 2</a> mediste cada <a href="../reference/glosario.html#frame">fotograma</a> y anotaste tus números: media de 27,6 ms en debug y 12,4 ms en release. Algo raro: en release los tiempos se amontonan justo debajo de 16,6 ms (16,4, 16,5, 16,9…). Hoy averiguas por qué, y aprendes la idea de Rust que ya está en tu línea de dibujo: las referencias.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> separar tu cronómetro en dos (<code>draw</code> y <code>present</code>) y ver cuál de los dos se come el tiempo. Después, entender por qué <code>draw</code> recibe <code>&amp;mut buf</code> y <code>&amp;self.grid</code>.<br>
+<strong>Por qué importa:</strong> si no sabes dónde se va el tiempo, puedes optimizar la parte equivocada. Esto te dice dónde mirar antes de pasar a la GPU.</p>
+</div>
+
+<h2>1. El experimento: ¿draw o present?</h2>
+<p>Tu cronómetro de hoy mide dos cosas juntas: <code>draw</code> (pintar la grilla en el buffer) y <code>present</code> (mandar el buffer a la ventana). Tengo una sospecha, pero <strong>no está probada</strong>: <code>buf.present()</code> podría esperar al refresco de la pantalla (<a href="../reference/glosario.html#vsync">vsync</a>). Si es así, el compilador no puede acelerar esa espera. Tus números dicen si es verdad.</p>
+
+<ol class="pasos">
+<li>Abre <code>src/main.rs</code>. Busca tu bloque de medición, <strong>líneas 88 a 91</strong>:
+<pre><code>let t = Instant::now();
+r.font.draw(&amp;mut buf, size.width as usize, &amp;self.grid);
+buf.present().unwrap();
+eprintln!("frame; {:?}",t.elapsed());</code></pre></li>
+<li>Cámbialo para que quede así. Las líneas con <code>// nueva</code> o <code>// cambiada</code> son lo nuevo; no hace falta copiar el comentario:
+<pre><code>let t = Instant::now();
+r.font.draw(&amp;mut buf, size.width as usize, &amp;self.grid);
+let draw = t.elapsed();                                      // nueva
+let p = Instant::now();                                      // nueva
+buf.present().unwrap();
+eprintln!("draw {:?} | present {:?}", draw, p.elapsed());   // cambiada</code></pre>
+La línea 88 y la 89 no cambian. Guardas el tiempo de <code>draw</code> en una variable, arrancas un segundo cronómetro <code>p</code>, y mides <code>present</code> aparte. Son 2 líneas nuevas y 1 cambiada. (De paso, el <code>frame;</code> con punto y coma era inofensivo; ahora desaparece.)</li>
+<li>Guarda. Ejecuta desde una terminal normal (no desde tu terminal nueva):
+<pre><code>cd ~/Desktop/dev/terminal
+cargo run --release</code></pre>
+Los números salen en la ventana donde ejecutaste <code>cargo run</code>.</li>
+<li>En tu terminal nueva escribe unos comandos (<code>ls</code>, <code>pwd</code>, una frase larga). Verás líneas como <code>draw … | present …</code>.</li>
+<li><strong>Anota dos números:</strong> un valor típico de <code>draw</code> y uno típico de <code>present</code>. Anota también el más alto de cada uno.</li>
+</ol>
+
+<h3>Cómo leer tus resultados</h3>
+<p>Hay dos resultados posibles. Compara tus dos números con los 16,6 ms de la <a href="https://web.dev/articles/rendering-performance">guía de web.dev</a>:</p>
+<ul>
+<li><strong><code>present</code> es grande</strong> (casi llena hasta ~16 ms) y <code>draw</code> es pequeño: estás esperando a la pantalla. El tiempo no es código lento. La hipótesis del vsync gana fuerza.</li>
+<li><strong><code>draw</code> es grande</strong> y <code>present</code> es pequeño: el costo es nuestro código de dibujo. Ahí sí hay algo que optimizar.</li>
+</ul>
+<p>Puede salir una mezcla. No te adelantes: lo que importa es lo que veas tú. Dime tus dos números en tu sesión.</p>
+
+<h2>2. Un concepto: referencias <code>&amp;</code> y <code>&amp;mut</code></h2>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch04-02-references-and-borrowing.md">Referencias y préstamos (cap. 4.2)</a>.</span>
+<p>Mira la línea que acabas de leer y la firma de la función que llama:</p>
+<div class="lado">
+<figure><figcaption>Quien llama · <span class="ref">main.rs:89</span></figcaption>
+<pre><code>r.font.draw(&amp;mut buf,
+    size.width as usize,
+    &amp;self.grid);</code></pre></figure>
+<figure><figcaption>La función · <span class="ref">render.rs:24</span></figcaption>
+<pre><code>pub fn draw(&amp;mut self,
+    buf: &amp;mut [u32],
+    width: usize,
+    grid: &amp;Grid)</code></pre></figure>
+</div>
+<p>Una <a href="../reference/glosario.html#referencia">referencia</a> es un préstamo: tú sigues siendo el dueño del dato y se lo prestas a la función por un rato. El libro lo explica así: una referencia te deja usar un valor sin tomar su propiedad. Hay dos tipos:</p>
+<ul>
+<li><code>&amp;</code>: prestar <strong>para leer</strong>. <code>grid: &amp;Grid</code> dice que <code>draw</code> solo mira la grilla.</li>
+<li><code>&amp;mut</code>: prestar <strong>para cambiar</strong>. <code>buf: &amp;mut [u32]</code> dice que <code>draw</code> puede escribir píxeles en el buffer.</li>
+</ul>
+<p>(El tipo <code>[u32]</code> con <code>&amp;</code> se llama <a href="../reference/glosario.html#slice">slice</a>: una vista de una lista de números, sin copiarla. Tu <code>buf</code> es un <code>Buffer</code> de softbuffer; Rust lo adapta solo a ese tipo.)</p>
+
+<h3>La regla</h3>
+<p>El libro lo resume así: en cualquier momento puedes tener <strong>o bien una</strong> referencia <code>&amp;mut</code>, <strong>o bien cualquier número</strong> de referencias <code>&amp;</code> al mismo dato. Nunca las dos cosas a la vez. Tiene sentido: si varios solo leen, nadie se estorba. Si uno está escribiendo, nadie más debería mirar a medias.</p>
+
+<h3>La analogía con JavaScript</h3>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>function draw(buf, grid) {
+  buf[0] = 0xff0000; // ok
+  grid.cells = [];   // ¡también ok!
+}</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>fn draw(buf: &amp;mut [u32],
+        grid: &amp;Grid) {
+    buf[0] = 0xff0000; // ok
+    // grid.cells = ...  no compila
+}</code></pre></figure>
+</div>
+<p>En JavaScript los objetos y arrays siempre se pasan por referencia, y quien los recibe puede cambiarlos sin avisar. En Rust la idea es la misma, pero se escribe a la vista (<code>&amp;</code> o <code>&amp;mut</code>) y el compilador la revisa <strong>antes de ejecutar</strong>. Si <code>draw</code> intenta cambiar <code>grid</code>, que solo prestaste para leer, el programa no compila.</p>
+
+<h3>Por qué importa para la velocidad</h3>
+<p>Tu ventana tiene millones de píxeles (<code>u32</code> cada uno, unos 4 bytes). Si <code>draw</code> recibiera una copia del buffer, copiarías esos millones en cada fotograma. Con <code>&amp;mut buf</code> no se copia nada: se presta el mismo buffer y <code>draw</code> escribe directo en él. Es una de las razones por las que Rust puede ser rápido, y por eso ves <code>&amp;</code> por todas partes en tu código de dibujo.</p>
+
+<h2>3. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas. Contesta de memoria, sin mirar arriba. Dos repasan las lecciones 1 y 2.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. En <span class="ref">render.rs:24</span> aparece <code>grid: &amp;Grid</code>. ¿Qué puede hacer <code>draw</code> con la grilla?</p>
+<button>Cambiar sus celdas a gusto</button>
+<button>Mirarla sin poder cambiarla</button>
+<button>Quedarse con ella para siempre</button>
+<p class="expl" hidden><code>&amp;</code> sin <code>mut</code> es un préstamo para leer. <code>draw</code> mira la grilla, pero no puede cambiarla ni quedársela: sigue siendo del dueño.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">2. Dos partes del código piden <code>&amp;mut</code> al mismo buffer en el mismo momento. ¿Qué pasa?</p>
+<button>Rust las deja, gana la última</button>
+<button>Rust las deja y avisa después</button>
+<button>Rust lo rechaza antes de correr</button>
+<p class="expl" hidden>La regla: una sola <code>&amp;mut</code> a la vez, o varias <code>&amp;</code>. Rust revisa esto al compilar, no al ejecutar. Por eso estos choques no llegan a tu programa.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">3. ¿Por qué ayuda a la velocidad pasar <code>&amp;mut buf</code> a <code>draw</code>?</p>
+<button>No se copian millones de píxeles</button>
+<button>La pantalla refresca más rápido</button>
+<button>El buffer queda guardado en disco</button>
+<p class="expl" hidden>Prestar no copia nada: <code>draw</code> escribe en el mismo buffer. Una copia por fotograma sería millones de píxeles movidos para nada.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">4. (Lección 2) Tu terminal mide 27,6 ms en debug y 12,4 ms en release. ¿Qué enseña esa diferencia?</p>
+<button>Debug usa otra pantalla distinta</button>
+<button>Release cambia lo que dibuja</button>
+<button>Debug no se optimiza; release sí</button>
+<p class="expl" hidden>Debug compila rápido pero sin optimizar; release tarda más en compilar y corre más rápido. Por eso se mide siempre con <code>--release</code>.</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">5. (Lección 1) Escribes <code>let x = 5;</code> y luego <code>x = 6;</code>. ¿Qué pasa al compilar?</p>
+<button>Funciona sin error, como en JavaScript</button>
+<button>Error del compilador: falta mut en x</button>
+<button>Rust vuelve mut la x por ti sola</button>
+<p class="expl" hidden>Sin <code>mut</code>, una variable no cambia. Para poder cambiarla, se escribe <code>let mut x = 5;</code>. En JavaScript, <code>let</code> a secas sí cambia; en Rust se parece a <code>const</code>.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>4. Si algo falla</h2>
+<div class="callout">
+<p><strong>¿No compila?</strong> Lee el error de arriba abajo, como en la lección 1. Causas típicas aquí:</p>
+<ul>
+<li><code>error[E0425]: cannot find value `draw` in this scope</code> (y otro igual con <code>`p`</code>): usaste la variable antes de crearla. La línea <code>eprintln!</code> debe ir <strong>después</strong> de <code>let draw</code> y <code>let p</code>.</li>
+<li>Escribiste <code>draw = t.elapsed();</code> sin <code>let</code>. Rust dice <code>cannot find value `draw` in this scope</code> y sugiere <code>help: you might have meant to introduce a new binding</code> (y luego falla la línea del <code>eprintln!</code>). Falta la palabra <code>let</code>.</li>
+<li><code>error: expected `;`, found `eprintln`</code>: se te cayó el <code>;</code> después de <code>buf.present().unwrap()</code>. Rust te marca con <code>help: add `;` here</code>.</li>
+</ul>
+<p>Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<p><strong>Reto opcional (3 minutos):</strong> abre <code>src/render.rs</code> y busca la función <code>draw_glyph</code> (<span class="ref">render.rs:46</span>). Tiene otro <code>&amp;mut</code> en sus parámetros. Escribe con tus palabras: ¿quién le presta qué a quién? Pista: mira cómo <code>draw</code> la llama en <span class="ref">render.rs:40</span>, y fíjate que ahí <code>buf</code> se pasa sin escribir <code>&amp;mut</code> otra vez. ¿Por qué? Cuéntaselo a Claude en tu sesión.</p>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Medir <code>draw</code> y <code>present</code> por separado, y leer qué parte gasta más tiempo.</li>
+<li>Explicar la diferencia entre <code>&amp;</code> (leer) y <code>&amp;mut</code> (cambiar).</li>
+<li>Decir la regla: una <code>&amp;mut</code> o varias <code>&amp;</code>, nunca las dos.</li>
+<li>Explicar por qué prestar el buffer es mejor que copiarlo.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html#referencias">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>. Si quieres repasar, vuelve a la <a href="0001-tu-primer-cambio-en-rust.html">lección 1</a> o a la <a href="0002-mide-antes-de-optimizar.html">lección 2</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch04-02-references-and-borrowing.md">El Lenguaje de Programación Rust (traducción al español), cap. 4.2: Referencias y préstamos</a>.<br>
+Lee el texto hasta "Referencias Mutables" y la regla del final, unos 10 minutos. Es el libro oficial, traducido por RustLangES. Si <a href="https://book.rustlang-es.org">book.rustlang-es.org</a> te da error, este enlace abre el texto en GitHub.</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Presupuesto de fotograma: <a href="https://web.dev/articles/rendering-performance">web.dev, Rendering Performance</a>. Versión oficial en inglés del capítulo: <a href="https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html">References and Borrowing</a>.</p>
+<p><a href="0004-latencia-de-tecla-con-option.html">Siguiente lección →</a></p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

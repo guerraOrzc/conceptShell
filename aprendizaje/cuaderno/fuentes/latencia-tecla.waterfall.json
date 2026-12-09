@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "diagram_type": "waterfall",
+  "meta": {
+    "title": "Una tecla: de la pulsación al fin de present",
+    "subtitle": "Medias de 8 pulsaciones en release. Hay 0,01 ms de redondeo.",
+    "locale": "es",
+    "evidence": "measured",
+    "unit": "ms",
+    "quality_profile": "showcase"
+  },
+  "spans": [
+    { "id": "lat", "name": "Latencia de tecla (media)", "service": "main.rs:80 a 97", "start": 0, "end": 16.96, "detail": "Desde self.tecla = Some(Instant::now()) hasta el eprintln! tras present. No incluye el scan-out de la pantalla." },
+    { "id": "presupuesto", "name": "Presupuesto de un fotograma a 60 Hz", "service": "referencia", "start": 0, "end": 16.6, "detail": "Línea de referencia de 16,6 ms, no es un paso del viaje." },
+    { "id": "shell", "name": "Tecla, PTY, eco de zsh, hilo lector y parser", "service": "pty.rs, grid.rs", "start": 0, "duration": 1.1, "parent": "lat", "detail": "Rango 0,7 a 1,9 ms. Es poco." },
+    { "id": "draw", "name": "draw (dibujar la grilla)", "service": "render.rs", "start": 1.1, "duration": 2.65, "parent": "lat", "detail": "main.rs:91" },
+    { "id": "present", "name": "present (esperar a la pantalla)", "service": "main.rs", "start": 3.75, "duration": 13.21, "parent": "lat", "emphasis": true, "detail": "main.rs:94. Es el 78 % de la latencia." }
+  ]
+}

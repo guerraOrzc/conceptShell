@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 1: tu primer cambio en Rust</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Tu primer cambio en Rust</h1>
+<p><em>Lección 1 · 15 a 20 minutos</em></p>
+
+<p>Hoy lees un trozo pequeño de código real de <strong>tu</strong> terminal, cambias un valor y ves el resultado en la ventana. Nada más.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> cambiar el color de fondo de tu terminal con <code>cargo run</code>.<br>
+<strong>Por qué importa:</strong> tu misión es usar tu propia terminal todos los días. Para eso tienes que poder leer su código y cambiarlo sin miedo.</p>
+</div>
+
+<p>La vez pasada viste el camino de una tecla: ventana, <a href="../reference/glosario.html#pty">PTY</a>, shell, <a href="../reference/glosario.html#parser">parser</a>, <a href="../reference/glosario.html#grid">grid</a>, pantalla (<a href="../reference/mapa-de-la-terminal.html#bucle">el mapa</a>). Hoy bajamos a una pieza de ese camino y la leemos línea por línea.</p>
+
+<h2>1. Cinco piezas para leer Rust</h2>
+<p>Solo necesitas cinco. Cada una sale de tus archivos, con su línea.</p>
+
+<h3>Función: <code>fn</code></h3>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch03-03-how-functions-work.md">Funciones (cap. 3.3)</a>.</span>
+<p>Igual que en JavaScript, pero los tipos van siempre escritos. Después de <code>-&gt;</code> va lo que devuelve.</p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>function keyBytes(
+  ev: KeyEvent,
+  mods: Mods
+): number[] | null {
+  ...
+}</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">input.rs:5</span></figcaption>
+<pre><code>pub fn key_bytes(
+  ev: &amp;KeyEvent,
+  mods: ModifiersState
+) -&gt; Option&lt;Vec&lt;u8&gt;&gt; {
+  ...
+}</code></pre></figure>
+</div>
+<p><code>Option&lt;...&gt;</code> significa "puede haber un valor o no" (como <code>T | null</code>). <code>pub</code> significa que otros archivos pueden usarla. El <code>&amp;</code> es un préstamo; por ahora, ignóralo.</p>
+
+<h3>Variable: <code>let</code> y <code>let mut</code></h3>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch03-01-variables-and-mutability.md">Variables y mutabilidad (cap. 3.1)</a>.</span>
+<p>En Rust una <a href="../reference/glosario.html#variable-inmutable">variable inmutable</a> es lo normal. Si quieres poder cambiarla, lo dices con <code>mut</code> y la haces <a href="../reference/glosario.html#mutable">mutable</a>.</p>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>const eventLoop = EventLoop.new();
+let app = { mods: empty() };
+app.mods = nuevo;</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">main.rs:95-96</span></figcaption>
+<pre><code>let event_loop = EventLoop::...;
+let mut app = App { ... };</code></pre></figure>
+</div>
+<p>Ojo: es al revés que en JS. En Rust, <code>let</code> a secas ya no cambia (como <code>const</code>), y <code>let mut</code> es el que cambia (como <code>let</code>). Si cambias algo sin <code>mut</code>, el <a href="../reference/glosario.html#compilar">compilador</a> te da un error.</p>
+
+<h3>Constante: <code>const</code></h3>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch03-01-variables-and-mutability.md">Constantes (cap. 3.1)</a>.</span>
+<p>Un valor fijo con nombre en MAYÚSCULAS y con su tipo escrito. <strong>Esta es la que vas a cambiar hoy.</strong></p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>export const BG: number = 0x1e1e1e;</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">grid.rs:4</span></figcaption>
+<pre><code>pub const BG: u32 = 0x1e1e1e;</code></pre></figure>
+</div>
+<p><code>u32</code> es un entero de 32 bits sin signo. <code>0x1e1e1e</code> es un color en hexadecimal, <code>RRGGBB</code>, igual que <code>#1e1e1e</code> en CSS: un gris casi negro. Todo el fondo de la ventana se pinta con este número (<span class="ref">render.rs:25</span>).</p>
+
+<h3>Struct</h3>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch05-01-defining-structs.md">Definir structs (cap. 5.1)</a>.</span>
+<p>Un <a href="../reference/glosario.html#struct">struct</a> agrupa datos con nombre. Cada celda de tu pantalla es uno.</p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>interface Cell {
+  ch: string;
+  fg: number;
+  bg: number;
+}</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">grid.rs:11-16</span></figcaption>
+<pre><code>pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+}</code></pre></figure>
+</div>
+<p>Una celda guarda un carácter y dos colores: el del texto (<code>fg</code>) y el del fondo (<code>bg</code>). La línea 17 crea la celda vacía <code>BLANK</code> con <code>bg: BG</code>. Por eso tu constante llega a cada celda.</p>
+
+<h3>Match</h3>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-02-match.md">El operador match (cap. 6.2)</a>.</span>
+<p><a href="../reference/glosario.html#match">Match</a> es como <code>switch</code>, pero Rust te obliga a cubrir <em>todos</em> los casos. La flecha <code>=&gt;</code> separa el caso del resultado, y <code>_</code> significa "cualquier otro".</p>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>switch (byte) {
+  case 10: linefeed(); break;
+  case 13: cx = 0; break;
+  default: break;
+}</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">grid.rs:75-82</span></figcaption>
+<pre><code>match byte {
+    b'\n' => self.linefeed(),
+    b'\r' => self.cx = 0,
+    ...
+    _ => {}
+}</code></pre></figure>
+</div>
+<p>Aquí <code>\n</code> y <code>\r</code> son los bytes de "línea nueva" y "volver al inicio". El caso <code>_ =&gt; {}</code> dice "con cualquier otro byte, no hagas nada". Sin él, no compila.</p>
+
+<h2>2. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas. Contesta de memoria, sin mirar arriba. Dos repasan la lección pasada.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. Escribes <code>let x = 5;</code> y luego <code>x = 6;</code>. ¿Qué pasa?</p>
+<button>Cambia x a seis sin error</button>
+<button>Da error: x no es mutable</button>
+<button>Ignora esa línea y no avisa</button>
+<p class="expl" hidden>Sin <code>mut</code>, la variable no cambia. El compilador lo detecta antes de ejecutar y te avisa con un error.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">2. En <code>grid.rs:81</code> está <code>_ =&gt; {}</code>. ¿Qué hace ese caso?</p>
+<button>Atrapa todos los demás casos</button>
+<button>Termina el programa con error</button>
+<button>Repite el primer caso siempre</button>
+<p class="expl" hidden><code>_</code> es el "cualquier otro". Cubre lo que los casos anteriores no cubrieron, y así <code>match</code> está completo.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">3. ¿Qué guarda un <code>Cell</code> (<code>grid.rs:11</code>)?</p>
+<button>Una lista de todas las filas</button>
+<button>Solo el número de columna</button>
+<button>Un carácter y sus dos colores</button>
+<p class="expl" hidden>Un struct agrupa datos con nombre: <code>ch</code> (el carácter), <code>fg</code> (color del texto) y <code>bg</code> (color del fondo).</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">4. (Lección pasada) Llegan bytes del shell. ¿Quién los convierte en cambios en el grid?</p>
+<button>El PTY dibuja cada letra</button>
+<button>El parser llama al grid</button>
+<button>El shell edita el grid</button>
+<p class="expl" hidden>El PTY solo transporta bytes. El parser (<code>vte</code>) los separa en texto y códigos de escape, y llama a funciones del grid como <code>print</code> (<span class="ref">main.rs:59</span>).</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">5. (Lección pasada) <code>key_bytes</code> devuelve <code>\r</code> al pulsar Enter. ¿Adónde va?</p>
+<button>Al parser y luego al grid</button>
+<button>Al grid y luego al parser</button>
+<button>Al PTY y después al shell</button>
+<p class="expl" hidden>Lo que tú escribes va por el PTY hacia el shell (<span class="ref">main.rs:77</span>). El grid solo recibe lo que el shell <em>devuelve</em>, por el camino contrario.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>3. Hazlo en tu terminal</h2>
+<p>Ahora cambias el fondo. Tú ejecutas los comandos; yo te digo qué deberías ver.</p>
+<ol class="pasos">
+<li>Abre una terminal normal (Terminal.app o la que uses hoy) y ve al proyecto:
+<pre><code>cd ~/Desktop/dev/terminal</code></pre>
+Si luego <code>cargo</code> no aparece ("command not found"), ejecuta primero: <code>. "$HOME/.cargo/env"</code></li>
+<li>Abre <code>src/grid.rs</code> en tu editor. En la <strong>línea 4</strong> está:
+<pre><code>pub const BG: u32 = 0x1e1e1e;</code></pre></li>
+<li>Cambia solo el número, por un azul marino:
+<pre><code>pub const BG: u32 = 0x0b2a4a;</code></pre>
+Guarda el archivo.</li>
+<li>Ejecuta:
+<pre><code>cargo run</code></pre>
+La primera vez tarda un poco, porque <a href="../reference/glosario.html#cargo">Cargo</a> <a href="../reference/glosario.html#compilar">compila</a> todo. Mientras ves "Compiling...", ya estás aprendiendo: eso es Rust traduciendo tu cambio.</li>
+<li><strong>Qué deberías ver:</strong> se abre tu terminal y el fondo es azul marino en vez de gris oscuro. El texto sigue igual. Escribe <code>ls</code> y pulsa Enter: todo funciona, solo cambió el color.</li>
+<li>Cierra la ventana. Decide: <strong>quédate</strong> con el color o <strong>deshaz</strong> el cambio volviendo a escribir <code>0x1e1e1e</code> en la línea 4.</li>
+</ol>
+
+<div class="callout">
+<p><strong>¿No compila?</strong> No te asustes: los errores de Rust son largos pero útiles. Lee de arriba abajo:</p>
+<ul>
+<li>La primera línea dice <code>error</code> y qué pasó.</li>
+<li>La línea siguiente dice el archivo y la línea (por ejemplo <code>src/grid.rs:4</code>).</li>
+<li>Rust marca con <code>^^^</code> el lugar exacto, y muchas veces escribe una línea <code>help:</code> con la solución.</li>
+</ul>
+<p>Causas típicas aquí: borraste el <code>;</code> al final, escribiste <code>0x</code> mal, o pusiste un número con letras que no son hexadecimales (solo 0-9 y a-f). Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<p><strong>Reto opcional (2 minutos):</strong> en <span class="ref">main.rs:48</span> cambia <code>16.0</code> por <code>22.0</code>: la letra será más grande. Prueba, mira y deshaz.</p>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Leer una <code>fn</code>, un <code>let</code> / <code>let mut</code>, un <code>const</code>, un <code>struct</code> y un <code>match</code>.</li>
+<li>Encontrar un valor en tu proyecto, cambiarlo y ver el efecto con <code>cargo run</code>.</li>
+<li>Leer un error del compilador sin asustarte.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch03-00-common-programming-concepts.md">El Lenguaje de Programación Rust (traducción al español), capítulo 3: conceptos comunes</a>.<br>
+Lee solo 3.1 (variables) y 3.3 (funciones), unos 10 minutos. Es el libro oficial, traducido por RustLangES. Por si el sitio <a href="https://book.rustlang-es.org">book.rustlang-es.org</a> te da error, estos enlaces abren el texto en GitHub.</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Cargo: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch01-03-hello-cargo.md">Hola, Cargo (cap. 1.3)</a>.</p>
+<p><a href="0002-mide-antes-de-optimizar.html">Siguiente lección →</a></p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cuaderno: mi terminal en Rust</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<main>
+<h1>Cuaderno: mi terminal en Rust</h1>
+<p class="sub">Aquí queda lo que aprendo. Después de cada sesión hay una entrada nueva; ábrela para repasar con los dibujos.</p>
+
+<h2>Dónde vamos</h2>
+<ul class="etapas">
+<li class="hecho"><span class="n">1 ✅</span><span>Terminal base: de la tecla a los píxeles</span></li>
+<li class="sig"><span class="n">2 ▶</span><span>GPU y medir la velocidad: en curso (lección 4 de la etapa)</span></li>
+<li class="pend"><span class="n">3</span><span>Bloques de comandos (zsh OSC 133)</span></li>
+<li class="pend"><span class="n">4</span><span>Editor de entrada moderno</span></li>
+<li class="pend"><span class="n">5</span><span>Paleta Cmd+P</span></li>
+<li class="pend"><span class="n">6</span><span>Ayuda de IA (API de Claude)</span></li>
+</ul>
+<p><a href="linea-de-tiempo.html">Ver la línea de tiempo visual</a></p>
+
+<h2>Entradas</h2>
+<div class="entrada">
+<h3>Sesión 4 · 2026-12-08</h3>
+<p>latencia 17 ms · 78 % en present · shell ~1 ms. Medí cuánto tarda una tecla en verse (8 teclas, release) con <code>Option&lt;Instant&gt;</code>, <code>if let</code> y <code>.take()</code>.</p>
+<p class="enlaces"><a href="0004-latencia-de-tecla.html">Entrada visual</a><a href="../lessons/0004-latencia-de-tecla-con-option.html">Lección</a><a href="../learning-records/0004-latencia-de-tecla.md">Registro</a></p>
+<p class="nota">Etapa 2 sigue en curso. Siguiente: lección 5, atacar la espera de <code>present</code>.</p>
+</div>
+<div class="entrada">
+<h3>Sesión 3 · 2026-12-08</h3>
+<p>Separé el cronómetro en <code>draw</code> y <code>present</code> (release, 48 fotogramas): draw 2.2 ms · present 11.1 ms. Casi todo el fotograma (83 %) es esperar en <code>present</code>. También vi <code>&amp;</code> y <code>&amp;mut</code>: el buffer se presta, no se copia.</p>
+<p class="enlaces"><a href="0003-referencias-y-present.html">Entrada visual</a><a href="../lessons/0003-referencias-y-donde-se-va-el-tiempo.html">Lección</a><a href="../learning-records/0003-referencias-y-present-domina.md">Registro</a></p>
+<p class="nota">Etapa 2 sigue en curso. Siguiente: no bloquear el hilo principal, medir latencia y camino a wgpu.</p>
+</div>
+<div class="entrada">
+<h3>Sesión 2 · 2026-12-07</h3>
+<p>Puse un cronómetro (<code>Instant::now()</code> y <code>.elapsed()</code>) en cada fotograma y comparé debug con <code>--release</code>: la diferencia es grande: debug 27.6 ms → release 12.4 ms (media).</p>
+<p class="enlaces"><a href="0002-mide-antes-de-optimizar.html">Entrada visual</a><a href="../lessons/0002-mide-antes-de-optimizar.html">Lección</a><a href="../learning-records/0002-medir-antes-de-optimizar.md">Registro</a></p>
+<p class="nota">Etapa 2 sigue en curso. Siguiente: lección 3, qué parte de dibujar cuesta más, y las referencias <code>&amp;</code> y <code>&amp;mut</code>.</p>
+</div>
+<div class="entrada">
+<h3>Sesión 1 · 2026-12-02 → 2026-12-07</h3>
+<p>Abrí mi propia terminal con <code>cargo run</code> y cambié el color de fondo en Rust: ahora es azul marino <code>0x0b2a4a</code>.</p>
+<p class="enlaces"><a href="0001-primera-terminal.html">Entrada visual</a><a href="../lessons/0001-tu-primer-cambio-en-rust.html">Lección</a><a href="../learning-records/0001-primera-terminal-y-primer-cambio-en-rust.md">Registro</a></p>
+<p class="nota">La duda del color quedó resuelta: ahora es azul marino 0x0b2a4a.</p>
+</div>
+
+<h2>Referencia rápida</h2>
+<ul class="compacta">
+<li><a href="../reference/glosario.html">Glosario de la terminal</a></li>
+<li><a href="../reference/rust-basico.html">Rust básico: hoja de referencia</a></li>
+<li><a href="../reference/mapa-de-la-terminal.html">Mapa de la terminal por dentro</a></li>
+</ul>
+
+<h2>Para profundizar</h2>
+<ul class="compacta">
+<li><a href="https://book.rustlang-es.org">El Lenguaje de Programación Rust</a> (libro, en español)</li>
+<li><a href="https://www.linusakesson.net/programming/tty/">The TTY demystified</a> (cómo funciona una terminal)</li>
+<li><a href="https://sotrh.github.io/learn-wgpu/">Learn Wgpu</a> (para la etapa 2)</li>
+<li>Más: <a href="../MISSION.md">MISSION.md</a> · <a href="../RESOURCES.md">RESOURCES.md</a></li>
+</ul>
+</main>
+</body>
+</html>

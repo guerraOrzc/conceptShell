@@ -1,0 +1,116 @@
+mod grid;
+mod input;
+mod pty;
+mod render;
+
+use grid::Grid;
+use std::{num::NonZeroU32, sync::Arc};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+use std::time::Instant;
+
+
+struct Ready {
+    window: Arc<Window>,
+    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    font: render::Font,
+    pty: pty::Pty,
+}
+
+struct App {
+    proxy: winit::event_loop::EventLoopProxy<Vec<u8>>,
+    grid: Grid,
+    parser: vte::Parser,
+    mods: ModifiersState,
+    ready: Option<Ready>, // se crea en `resumed`, cuando ya se puede abrir la ventana
+    tecla:Option<Instant>,
+}
+
+impl App {
+    // Recalcula columnas/filas según el tamaño de la ventana y avisa al shell.
+    fn fit(&mut self) {
+        let Some(r) = &self.ready else { return };
+        let size = r.window.inner_size();
+        let cols = (size.width as usize / r.font.cw).max(1);
+        let rows = (size.height as usize / r.font.ch).max(1);
+        self.grid.resize(cols, rows);
+        r.pty.resize(cols as u16, rows as u16);
+    }
+}
+
+impl ApplicationHandler<Vec<u8>> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        let attrs = Window::default_attributes().with_title("terminal").with_inner_size(LogicalSize::new(800, 500));
+        let window = Arc::new(el.create_window(attrs).unwrap());
+        let context = softbuffer::Context::new(window.clone()).unwrap();
+        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
+        let font = render::Font::new(16.0 * window.scale_factor() as f32);
+        let pty = pty::Pty::spawn(80, 24, self.proxy.clone());
+        self.ready = Some(Ready { window, surface, font, pty });
+        self.fit();
+    }
+
+    // Llegaron bytes del shell: los parseamos y pedimos redibujar.
+    fn user_event(&mut self, el: &ActiveEventLoop, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return el.exit();
+        }
+        self.parser.advance(&mut self.grid, &bytes);
+        if let Some(r) = &self.ready {
+            r.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::Resized(_) => {
+                self.fit();
+                if let Some(r) = &self.ready {
+                    r.window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let (Some(bytes), Some(r)) = (input::key_bytes(&event, self.mods), &mut self.ready) {
+                    self.tecla = Some(Instant::now());
+                    r.pty.write(&bytes);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(r) = &mut self.ready else { return };
+                let size = r.window.inner_size();
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+                r.surface.resize(w, h).unwrap();
+                let mut buf = r.surface.buffer_mut().unwrap();
+                let t = Instant::now();
+                r.font.draw(&mut buf, size.width as usize, &self.grid);
+                let draw = t.elapsed();
+                let p = Instant::now(); 
+                buf.present().unwrap();
+                eprintln!("draw {:?} | present:{:?}",draw,p.elapsed());
+                if let Some(t0) = self.tecla.take(){
+                    eprintln!("latencia tecla {:?}", t0.elapsed());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let event_loop = EventLoop::<Vec<u8>>::with_user_event().build().unwrap();
+    let mut app = App {
+        proxy: event_loop.create_proxy(),
+        grid: Grid::new(80, 24),
+        parser: vte::Parser::new(),
+        mods: ModifiersState::empty(),
+        ready: None,
+        tecla:None,
+    };
+    event_loop.run_app(&mut app).unwrap();
+}

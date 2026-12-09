@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 2: mide antes de optimizar</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Mide antes de optimizar</h1>
+<p><em>Lección 2 · 20 a 25 minutos</em></p>
+
+<p>Tu meta es una terminal rápida. Pero "rápida" sin números es solo una sensación. Hoy le pones un cronómetro al dibujo de tu terminal y miras tus propios números.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> escribir 3 líneas que midan cuánto tarda tu terminal en dibujar cada <a href="../reference/glosario.html#frame">fotograma</a>, y comparar <code>cargo run</code> con <code>cargo run --release</code>.<br>
+<strong>Por qué importa:</strong> tu misión es una terminal rápida. Si no mides, no sabes si un cambio ayudó. Cuando llegue la GPU, compararás contra los números que anotes hoy.</p>
+</div>
+
+<h2>1. Qué es un fotograma y cuánto tiempo tiene</h2>
+<span class="cita">Fuente: <a href="https://web.dev/articles/rendering-performance">web.dev, "Rendering Performance"</a>.</span>
+<p>Un <a href="../reference/glosario.html#frame">fotograma</a> (<em>frame</em>) es una imagen completa de tu ventana. La pantalla se refresca 60 veces por segundo en la mayoría de los equipos. Eso deja unos 16,6 milisegundos para preparar cada imagen. La guía de web.dev lo dice así: el navegador tiene 16,66 ms para producir cada fotograma.</p>
+<p>Tu terminal no dibuja 60 veces por segundo sin parar. Dibuja un fotograma cuando llegan bytes del shell (<span class="ref">main.rs:61</span>) o cuando cambias el tamaño de la ventana (<span class="ref">main.rs:72</span>). Todo el dibujo ocurre en un solo lugar: <span class="ref">main.rs:80-88</span>.</p>
+
+<p>Hay otra razón para medir. Al escribir, importa la <a href="../reference/glosario.html#latencia">latencia</a>: el tiempo entre pulsar la tecla y ver la letra. Dan Luu midió ese tiempo en varias terminales y concluyó que la mayoría tiene latencia suficiente para empeorar la experiencia (<a href="https://danluu.com/term-latency/">"Terminal latency"</a>). Hoy medimos solo una parte de ese camino: el dibujo.</p>
+
+<h2>2. Cinco piezas nuevas</h2>
+
+<h3>Importar: <code>use</code></h3>
+<span class="cita">Libro: <a href="https://doc.rust-lang.org/book/ch07-04-bringing-paths-into-scope-with-the-use-keyword.html">Traer rutas al ámbito con <code>use</code> (cap. 7.4)</a>.</span>
+<p><code>use</code> crea un atajo a un nombre largo, para escribir solo el nombre corto. Es como un <code>import</code>.</p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>import { Window } from "winit";</code></pre></figure>
+<figure><figcaption>Rust · <span class="ref">main.rs:13</span></figcaption>
+<pre><code>use winit::window::{Window, WindowId};</code></pre></figure>
+</div>
+<p>Sin <code>use</code> tendrías que escribir <code>std::time::Instant</code> completo cada vez.</p>
+
+<h3>El cronómetro: <code>Instant</code></h3>
+<span class="cita">Docs: <a href="https://doc.rust-lang.org/std/time/struct.Instant.html">std::time::Instant</a>. Un reloj que nunca va hacia atrás, hecho para medir cuánto tarda algo.</span>
+<p><code>Instant::now()</code> guarda "ahora". <code>.elapsed()</code> dice cuánto tiempo pasó desde ese momento.</p>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>const t = performance.now();
+draw();
+console.log(performance.now() - t);</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>let t = Instant::now();
+draw();
+eprintln!("{:?}", t.elapsed());</code></pre></figure>
+</div>
+<p>La diferencia: en JavaScript restas dos números tú mismo. En Rust, <code>.elapsed()</code> ya te da la duración. El <code>{:?}</code> la imprime con su unidad (por ejemplo <code>ms</code> o <code>µs</code>).</p>
+
+<h3>El signo <code>!</code>: una macro</h3>
+<span class="cita">Libro: <a href="https://doc.rust-lang.org/book/ch20-05-macros.html">Macros (cap. 20.5)</a>.</span>
+<p>Un nombre con <code>!</code> al final, como <code>eprintln!</code>, no es una función normal: es una <a href="../reference/glosario.html#macro">macro</a>, código que escribe código antes de compilar. Una razón práctica: puede recibir un número distinto de argumentos. Si olvidas el <code>!</code>, el compilador no encuentra la función.</p>
+
+<h3>Imprimir por stderr: <code>eprintln!</code></h3>
+<span class="cita">Docs: <a href="https://doc.rust-lang.org/std/macro.eprintln.html"><code>eprintln!</code></a>.</span>
+<p><code>eprintln!</code> imprime en <em>stderr</em>, el canal para avisos. <code>println!</code> imprime en <em>stdout</em>, el canal del resultado normal del programa. La documentación recomienda <code>eprintln!</code> para mensajes de diagnóstico, como estos tiempos.</p>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>console.error("frame:", ms);</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>eprintln!("frame: {:?}", t.elapsed());</code></pre></figure>
+</div>
+
+<h3>Debug contra release</h3>
+<span class="cita">Libro: <a href="https://doc.rust-lang.org/book/ch01-03-hello-cargo.html">Hola, Cargo (cap. 1.3, "Building for Release")</a>.</span>
+<p><code>cargo run</code> compila en modo <a href="../reference/glosario.html#debug-release">debug</a>: rápido de compilar, pero sin optimizar. <code>cargo run --release</code> compila en modo <a href="../reference/glosario.html#debug-release">release</a>: tarda más en compilar, pero el programa corre más rápido. El libro dice que, si mides la velocidad de tu código, debes usar release.</p>
+<div class="lado">
+<figure><figcaption>Web</figcaption>
+<pre><code>npm run dev     # rápido de armar
+npm run build   # minificado, optimizado</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>cargo run
+cargo run --release</code></pre></figure>
+</div>
+<p>Es parecido a un build de desarrollo contra uno de producción. Por eso hoy mides los dos: un número de debug no dice cómo es tu terminal de verdad.</p>
+
+<h2>3. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas. Contesta de memoria, sin mirar arriba. Dos repasan la lección 1.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. ¿Por qué mides con <code>cargo run</code> y con <code>cargo run --release</code>?</p>
+<button>Release usa menos memoria que debug</button>
+<button>Debug no está optimizado, release sí</button>
+<button>Release cambia los colores de pantalla</button>
+<p class="expl" hidden>Debug compila rápido pero sin optimizar. Release tarda más en compilar y el programa corre más rápido. Para medir velocidad se usa release.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">2. (Lección 1) En <span class="ref">main.rs:96</span> está <code>let mut app</code>. ¿Qué permite <code>mut</code>?</p>
+<button>Que app sea mucho más rápida</button>
+<button>Que app se guarde en disco</button>
+<button>Que app cambie después de crearse</button>
+<p class="expl" hidden>Sin <code>mut</code>, una variable no cambia. Con <code>mut</code>, el programa puede modificarla después. Es al revés que en JavaScript: <code>let</code> a secas es como <code>const</code>.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">3. Creaste <code>t</code> con <code>Instant::now()</code>. ¿Qué devuelve <code>t.elapsed()</code>?</p>
+<button>El tiempo pasado desde t</button>
+<button>La hora exacta del reloj</button>
+<button>El total de fotogramas hechos</button>
+<p class="expl" hidden><code>elapsed()</code> devuelve una duración: cuánto pasó desde que creaste el <code>Instant</code>. Es como restar dos <code>performance.now()</code>.</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">4. (Lección 1) Un <code>match</code> no cubre todos los casos posibles. ¿Qué pasa?</p>
+<button>Rust lo ejecuta y avisa luego</button>
+<button>El compilador lo rechaza con error</button>
+<button>Rust usa el primer caso siempre</button>
+<p class="expl" hidden><code>match</code> debe cubrir todos los casos. Por eso existe <code>_ =&gt; {}</code> en <span class="ref">grid.rs:81</span>: atrapa "cualquier otro".</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">5. ¿Por qué usamos <code>eprintln!</code> y no <code>println!</code> para los tiempos?</p>
+<button>Porque println no existe en Rust</button>
+<button>Porque eprintln es mucho más rápido</button>
+<button>Porque es para avisos, no resultados</button>
+<p class="expl" hidden><code>eprintln!</code> escribe en stderr, que es para diagnóstico. <code>println!</code> existe y es el canal del resultado normal del programa. La velocidad no cambia el motivo.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>4. Hazlo en tu terminal</h2>
+<p>Ahora pones el cronómetro. Tú ejecutas los comandos; yo te digo qué deberías ver.</p>
+<ol class="pasos">
+<li>Abre <code>src/main.rs</code> en tu editor. Busca el bloque que dibuja, en las <strong>líneas 85 a 87</strong>:
+<pre><code>let mut buf = r.surface.buffer_mut().unwrap();
+r.font.draw(&amp;mut buf, size.width as usize, &amp;self.grid);
+buf.present().unwrap();</code></pre></li>
+<li>Añade <strong>una línea después de la 85</strong> y <strong>una línea después de la 87</strong>. Debe quedar así (las dos líneas nuevas llevan <code>// nueva</code>; no hace falta copiar el comentario):
+<pre><code>let mut buf = r.surface.buffer_mut().unwrap();
+let t = Instant::now();                          // nueva
+r.font.draw(&amp;mut buf, size.width as usize, &amp;self.grid);
+buf.present().unwrap();
+eprintln!("frame: {:?}", t.elapsed());           // nueva</code></pre>
+Mides dos cosas: dibujar la grilla (<code>draw</code>) y mostrarla en la ventana (<code>present</code>).</li>
+<li>Arriba, en el mismo archivo, añade el <code>use</code> <strong>después de la línea 13</strong> (la que dice <code>use winit::window::{Window, WindowId};</code>):
+<pre><code>use std::time::Instant;</code></pre>
+Guarda el archivo. Son 3 líneas nuevas en total.</li>
+<li>Ejecuta en modo debug:
+<pre><code>cd ~/Desktop/dev/terminal
+cargo run</code></pre>
+Se abre tu terminal. <strong>Los números salen en la ventana donde ejecutaste <code>cargo run</code></strong>, no dentro de tu terminal nueva. Verás líneas como <code>frame: ...</code>.</li>
+<li>En tu terminal nueva escribe unos comandos (<code>ls</code>, <code>pwd</code>, una frase larga) y mira cómo salen números nuevos. Escribe <strong>3 o 4 valores típicos</strong> que veas. Anota también el más alto.</li>
+<li>Cierra la ventana de tu terminal. Ahora ejecuta en modo release:
+<pre><code>cargo run --release</code></pre>
+La primera vez compila otra vez todo y tarda más. Haz lo mismo que en el paso 5 y <strong>anota los dos números</strong> (debug y release). La próxima lección los necesita.</li>
+</ol>
+
+<p><strong>Qué deberías ver:</strong> líneas <code>frame: ...</code> con una unidad (<code>µs</code> o <code>ms</code>) en las dos versiones. Compara tus dos conjuntos de números: ¿cuál es más pequeño? Compáralos también con los 16,6 ms de la sección 1. Esos números son tuyos, y dependen de tu computador.</p>
+
+<div class="callout">
+<p><strong>¿No compila?</strong> Lee el error de arriba abajo, como en la lección 1. Causas típicas aquí:</p>
+<ul>
+<li><code>cannot find type `Instant` in this scope</code>: falta la línea <code>use std::time::Instant;</code>, o está en el lugar equivocado. Debe quedar fuera de cualquier función, junto a los otros <code>use</code>.</li>
+<li><code>cannot find function `eprintln` in this scope</code>: olvidaste el <code>!</code>. Es <code>eprintln!</code>, con signo.</li>
+<li><code>cannot find value t</code>: escribiste <code>let t</code> después de <code>present</code>, o le cambiaste el nombre en una de las dos líneas.</li>
+<li>Falta un <code>;</code> al final de una de las líneas nuevas.</li>
+</ul>
+<p>Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<p><strong>Reto opcional (3 minutos):</strong> con <code>cargo run --release</code>, escribe dentro de tu terminal <code>seq 1 100000</code> y pulsa Enter. Esto llena la pantalla de golpe. Mira los <code>frame: ...</code> mientras corre. ¿Suben los tiempos? ¿Pasan de los 16,6 ms? Anótalo. Luego repite en debug.</p>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Medir cuánto tarda un trozo de código con <code>Instant::now()</code> y <code>.elapsed()</code>.</li>
+<li>Leer un <code>use</code>, y saber que un nombre con <code>!</code> es una macro.</li>
+<li>Explicar por qué se mide en release y no en debug.</li>
+<li>Comparar tus números con el presupuesto de ~16,6 ms por fotograma.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>. Si quieres repasar, vuelve a la <a href="0001-tu-primer-cambio-en-rust.html">lección 1</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://danluu.com/term-latency/">"Terminal latency", de Dan Luu</a>.<br>
+Lee la introducción y mira las tablas, unos 10 minutos. Mide la latencia de varias terminales, justo lo que tú harás con la tuya. Está en inglés; si algo no se entiende, pídele a Claude que te lo explique.</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Presupuesto de fotograma: <a href="https://web.dev/articles/rendering-performance">web.dev, Rendering Performance</a>.</p>
+<p><a href="0003-referencias-y-donde-se-va-el-tiempo.html">Siguiente lección →</a></p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

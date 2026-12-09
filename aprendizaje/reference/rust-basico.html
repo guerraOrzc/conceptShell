@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rust básico: hoja de referencia</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<main>
+<h1>Rust básico</h1>
+<p>Lo que enseñaron la <a href="../lessons/0001-tu-primer-cambio-en-rust.html">lección 1</a> la <a href="../lessons/0002-mide-antes-de-optimizar.html">lección 2</a> y la <a href="../lessons/0003-referencias-y-donde-se-va-el-tiempo.html">lección 3</a> y la <a href="../lessons/0004-latencia-de-tecla-con-option.html">lección 4</a>. Cada pieza con su equivalente en JavaScript. Términos en el <a href="glosario.html">glosario</a>.</p>
+
+<h2>Piezas del lenguaje</h2>
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>pub fn key_bytes(ev: &amp;KeyEvent)
+  -&gt; Option&lt;Vec&lt;u8&gt;&gt; { ... }</code></pre></figure>
+<figure><figcaption>JavaScript / TypeScript</figcaption><pre><code>function keyBytes(ev: KeyEvent)
+  : number[] | null { ... }</code></pre></figure></div>
+<p><code>fn</code>: función. Los tipos van escritos. Después de <code>-&gt;</code>, lo que devuelve. <span class="ref">input.rs:5</span></p>
+
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>let x = 5;       // no cambia
+let mut y = 5;   // sí cambia
+y = 6;</code></pre></figure>
+<figure><figcaption>JavaScript</figcaption><pre><code>const x = 5;
+let y = 5;
+y = 6;</code></pre></figure></div>
+<p><code>let</code> = no cambia (como <code>const</code>). <code>let mut</code> = sí cambia (como <code>let</code>). <span class="ref">main.rs:95-96</span></p>
+
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>pub const BG: u32 = 0x1e1e1e;</code></pre></figure>
+<figure><figcaption>TypeScript</figcaption><pre><code>export const BG: number = 0x1e1e1e;</code></pre></figure></div>
+<p><code>const</code>: valor fijo, en MAYÚSCULAS, con tipo. Colores: <code>0xRRGGBB</code>. <span class="ref">grid.rs:4</span></p>
+
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+}</code></pre></figure>
+<figure><figcaption>TypeScript</figcaption><pre><code>interface Cell {
+  ch: string;
+  fg: number;
+  bg: number;
+}</code></pre></figure></div>
+<p><code>struct</code>: agrupa datos con nombre. <span class="ref">grid.rs:11-16</span></p>
+
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>match byte {
+    b'\r' => self.cx = 0,
+    _ => {}
+}</code></pre></figure>
+<figure><figcaption>JavaScript</figcaption><pre><code>switch (byte) {
+  case 13: cx = 0; break;
+  default: break;
+}</code></pre></figure></div>
+<p><code>match</code>: como <code>switch</code>, pero debe cubrir todos los casos. <code>_</code> = cualquier otro. <span class="ref">grid.rs:75-82</span></p>
+
+<h2>Medir tiempo (lección 2)</h2>
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>use std::time::Instant;
+
+let t = Instant::now();
+trabajo();
+eprintln!("{:?}", t.elapsed());</code></pre></figure>
+<figure><figcaption>JavaScript</figcaption><pre><code>import { x } from "m";
+
+const t = performance.now();
+trabajo();
+console.error(performance.now() - t);</code></pre></figure></div>
+<p><code>use</code>: atajo a un nombre largo (como <code>import</code>). <code>Instant::now()</code>: guarda "ahora". <code>.elapsed()</code>: cuánto pasó desde entonces. <span class="ref">main.rs:14, 87, 90</span> (después del cambio de la lección 2)</p>
+<p><code>!</code> al final de un nombre = <a href="glosario.html#macro">macro</a> (código que escribe código), no una función. <code>eprintln!</code> imprime en stderr (avisos); <code>println!</code> en stdout (resultado). <code>{:?}</code> imprime un valor en formato de depuración.</p>
+
+<h2 id="referencias">Referencias (lección 3)</h2>
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>fn draw(&amp;mut self,
+        buf: &amp;mut [u32],
+        grid: &amp;Grid)
+
+r.font.draw(&amp;mut buf, w, &amp;self.grid);</code></pre></figure>
+<figure><figcaption>JavaScript</figcaption><pre><code>function draw(buf, grid) {
+  // buf y grid ya son referencias;
+  // JS no distingue leer de cambiar
+}
+draw(buf, grid);</code></pre></figure></div>
+<p><code>&amp;</code> = prestar para <strong>leer</strong>. <code>&amp;mut</code> = prestar para <strong>cambiar</strong>. El dueño no cambia. <span class="ref">render.rs:24</span>, <span class="ref">main.rs:89</span></p>
+<p><strong>La regla:</strong> a la vez, <em>o</em> una sola <code>&amp;mut</code>, <em>o</em> cualquier número de <code>&amp;</code> al mismo dato. Si no se cumple, no compila. Ver <a href="glosario.html#referencia">referencia</a>, <a href="glosario.html#prestamo">préstamo</a> y <a href="glosario.html#slice">slice</a>.</p>
+<p>Por qué importa: prestar no copia. El buffer de píxeles no se copia en cada fotograma.</p>
+<p>Medir por partes: <code>let draw = t.elapsed();</code> guarda el tiempo; <code>let p = Instant::now();</code> arranca otro cronómetro para <code>present</code>. Ver <a href="glosario.html#vsync">vsync</a>.</p>
+
+<h2 id="option">Option, if let y take (lección 4)</h2>
+<div class="lado"><figure><figcaption>Rust</figcaption><pre><code>tecla: Option&lt;Instant&gt;   // campo
+
+self.tecla = Some(Instant::now());
+
+if let Some(t0) = self.tecla.take() {
+    eprintln!("{:?}", t0.elapsed());
+}</code></pre></figure>
+<figure><figcaption>TypeScript</figcaption><pre><code>tecla: number | null   // campo
+
+this.tecla = performance.now();
+
+const t0 = this.tecla; this.tecla = null;
+if (t0 !== null) {
+  console.error(performance.now() - t0);
+}</code></pre></figure></div>
+<p><code>Option&lt;T&gt;</code> = <code>Some(valor)</code> o <code>None</code>. No hay <code>null</code>: el compilador te obliga a atender el <code>None</code>. <code>if let</code> = un <code>match</code> con un solo caso. <code>.take()</code> = saca el valor y deja <code>None</code> (se usa una sola vez). Ver <a href="glosario.html#option">Option</a>, <a href="glosario.html#if-let">if let</a>, <a href="glosario.html#take">take</a>. <span class="ref">main.rs:30, 80, 96-98, 113</span> (después del cambio de la lección 4)</p>
+<p>Escribir <code>self.tecla</code> mientras <code>r = &amp;mut self.ready</code> sigue vivo compila: son campos distintos. Llamar <code>self.fit()</code> (todo <code>&amp;mut self</code>) en ese momento no.</p>
+<p>Latencia de tecla ≠ tiempo por fotograma. Ver <a href="glosario.html#latencia">latencia</a> y <a href="glosario.html#scan-out">scan-out</a>.</p>
+
+<h2>Comandos de Cargo</h2>
+<div class="lado"><figure><figcaption>Cargo</figcaption><pre><code>cargo run     # compila y abre
+cargo build   # solo compila
+cargo run --release  # optimizado: para medir
+cargo test    # corre las pruebas</code></pre></figure>
+<figure><figcaption>npm</figcaption><pre><code>npm run dev
+npm run build
+npm test</code></pre></figure></div>
+<p>Se ejecutan en <code>~/Desktop/dev/terminal</code>. Si no aparece <code>cargo</code>: <code>. "$HOME/.cargo/env"</code>. Las pruebas de tu proyecto están al final de <span class="ref">grid.rs</span>.</p>
+
+<h2>Leer un error del compilador</h2>
+<ol>
+<li>Primera línea: <code>error</code> y qué pasó.</li>
+<li>Segunda línea: archivo y línea (<code>src/grid.rs:4</code>).</li>
+<li>Busca <code>^^^</code> y <code>help:</code>.</li>
+</ol>
+<p>Debug (<code>cargo run</code>) no está optimizado; release (<code>--release</code>) sí. Mide siempre en release. Ver <a href="glosario.html#debug-release">debug y release</a>.</p>
+<p class="nota">Fuente: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch03-01-variables-and-mutability.md">libro de Rust en español, caps. 3.1, 3.3, 5.1, 6.2</a>, <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch04-02-references-and-borrowing.md">4.2</a>, <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-01-defining-an-enum.md">6.1 (Option)</a>, <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-03-if-let.md">6.3 (if let)</a>, <a href="https://doc.rust-lang.org/std/option/enum.Option.html#method.take">Option::take</a>; <a href="https://doc.rust-lang.org/book/ch01-03-hello-cargo.html">release (1.3)</a>, <a href="https://doc.rust-lang.org/std/time/struct.Instant.html">Instant</a>, <a href="https://doc.rust-lang.org/std/macro.eprintln.html">eprintln!</a>.</p>
+</main>
+</body>
+</html>

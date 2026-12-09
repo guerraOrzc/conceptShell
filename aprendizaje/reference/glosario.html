@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glosario de la terminal</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<main>
+<h1>Glosario: construir una terminal</h1>
+<p>Las palabras que usamos en este curso, con una sola definición cada una. Si dos palabras significan lo mismo, usamos la primera y evitamos las otras.</p>
+
+<h2>La terminal y sus partes</h2>
+<dl>
+<dt>Terminal (emulador de terminal)</dt>
+<dd>Programa con ventana que muestra texto y envía lo que escribes a un programa que corre dentro. Nuestro proyecto es una terminal.</dd>
+<dd class="evitar">Evitar: consola, línea de comandos (son cosas parecidas pero no iguales).</dd>
+
+<dt>Shell</dt>
+<dd>El programa que corre dentro de la terminal y ejecuta tus comandos. Ejemplo: zsh. La terminal solo lo muestra; el shell es quien piensa.</dd>
+<dd class="evitar">Evitar: llamar "terminal" al shell.</dd>
+
+<dt id="pty">PTY (pseudo-terminal)</dt>
+<dd>Un par de canales del sistema operativo que conecta la terminal con el shell: lo que la terminal escribe llega al shell, y lo que el shell imprime vuelve a la terminal.</dd>
+
+<dt>Hilo (thread)</dt>
+<dd>Una línea de ejecución dentro de un programa. Varios hilos pueden trabajar a la vez, por ejemplo uno leyendo el PTY y otro dibujando.</dd>
+</dl>
+
+<h2>Entender lo que llega del shell</h2>
+<dl>
+<dt>Código de escape (escape sequence)</dt>
+<dd>Una secuencia especial de bytes dentro del texto que no se dibuja, sino que da una orden: mover el cursor, cambiar el color, borrar la pantalla.</dd>
+
+<dt id="parser">Parser</dt>
+<dd>Código que lee los bytes que llegan y los separa en texto normal y códigos de escape. En el proyecto lo hace la crate <code>vte</code>.</dd>
+</dl>
+
+<h2>La pantalla</h2>
+<dl>
+<dt id="grid">Grid (cuadrícula)</dt>
+<dd>La tabla de filas y columnas donde la terminal guarda lo que hay en pantalla. Es el estado que el dibujo lee. En el proyecto: <code>grid.rs</code>.</dd>
+
+<dt>Celda</dt>
+<dd>Un cuadrito de la cuadrícula. Guarda un carácter y su estilo (color, etc.).</dd>
+
+<dt>Cursor</dt>
+<dd>La posición (fila y columna) de la cuadrícula donde se escribirá el siguiente carácter.</dd>
+
+<dt>Glyph</dt>
+<dd>La forma dibujada de un carácter en una fuente concreta. La letra "a" es el carácter; su glyph es el dibujo.</dd>
+
+<dt>Rasterizar</dt>
+<dd>Convertir una forma (como un glyph) en píxeles que se pueden pintar en pantalla.</dd>
+</dl>
+
+<h2>Rendimiento</h2>
+<dl>
+<dt id="frame">Frame (fotograma)</dt>
+<dd>Una imagen completa de la ventana. A 60 Hz hay unos 16,6 ms para preparar cada una. En el proyecto, un fotograma se dibuja en <code>main.rs</code>, en <code>RedrawRequested</code>.</dd>
+
+<dt id="vsync">Vsync</dt>
+<dd>Esperar a que la pantalla termine de refrescarse antes de mostrar una imagen nueva. Si <code>present()</code> lo hace, ese tiempo cuenta en el cronómetro aunque no sea trabajo de tu código. En tu proyecto es una hipótesis, que la lección 3 te deja comprobar.</dd>
+
+<dt id="latencia">Latencia (de entrada)</dt>
+<dd>El tiempo entre una acción y su resultado visible. En una terminal: desde que pulsas una tecla hasta que ves la letra en pantalla. En el proyecto la medimos desde <code>KeyboardInput</code> hasta el final de <code>present()</code>; no incluye el <a href="#scan-out">scan-out</a>.</dd>
+<dd class="evitar">Evitar: confundirla con "fps" o con el tiempo por <a href="#frame">fotograma</a> (cuánto cuesta dibujar una imagen), que son otras medidas.</dd>
+
+<dt id="scan-out">Scan-out (refresco de pantalla)</dt>
+<dd>El momento en que la pantalla lee la imagen y la pinta en el panel, línea por línea, al ritmo de su frecuencia (por ejemplo 60 Hz). Ocurre después de <code>present()</code> y no se puede medir desde dentro del programa.</dd>
+
+<dt>CPU y GPU</dt>
+<dd>La CPU es el procesador general del computador. La GPU es un procesador hecho para hacer muchas tareas parecidas a la vez, como pintar miles de píxeles. La etapa 1 dibuja con la CPU; la etapa 2 pasa a la GPU.</dd>
+</dl>
+
+<h2>Rust</h2>
+<dl>
+<dt id="crate">Crate</dt>
+<dd>Un paquete de código de Rust. Parecido a un paquete de npm. Ejemplos: <code>winit</code>, <code>vte</code>.</dd>
+
+<dt id="cargo">Cargo</dt>
+<dd>La herramienta de Rust que compila el proyecto, descarga crates y lo ejecuta (<code>cargo run</code>). Parecido a npm.</dd>
+</dl>
+<h2>Leer Rust</h2>
+<dl>
+<dt id="funcion">Función (<code>fn</code>)</dt>
+<dd>Un bloque de código con nombre que recibe datos y puede devolver un resultado. Igual que una función de JavaScript, pero los tipos se escriben siempre.</dd>
+
+<dt id="variable-inmutable">Variable inmutable</dt>
+<dd>Una variable creada con <code>let</code>: una vez que tiene valor, no se puede cambiar. Es lo normal en Rust.</dd>
+<dd class="evitar">Evitar: "constante" (eso es <code>const</code>, otra cosa).</dd>
+
+<dt id="mutable">Mutable (<code>let mut</code>)</dt>
+<dd>Una variable que dices de forma explícita que puede cambiar de valor después.</dd>
+
+<dt id="const">Constante (<code>const</code>)</dt>
+<dd>Un valor con nombre que se fija al compilar y nunca cambia. Se escribe en MAYÚSCULAS y lleva su tipo. Ejemplo: <code>BG</code> en <code>grid.rs</code>.</dd>
+
+<dt id="struct">Struct</dt>
+<dd>Un tipo que agrupa varios datos con nombre. Parecido a un objeto o a una <code>interface</code> de TypeScript. Ejemplo: <code>Cell</code>.</dd>
+
+<dt id="match">Match</dt>
+<dd>Una expresión que compara un valor con una lista de casos y ejecuta el que coincide. Debe cubrir todos los casos posibles. Parecido a <code>switch</code>.</dd>
+
+<dt id="compilar">Compilar</dt>
+<dd>Traducir el código de Rust a un programa que el computador puede ejecutar. Si hay un error, no se genera el programa y Cargo te muestra el mensaje.</dd>
+
+<dt id="debug-release">Debug y release</dt>
+<dd>Dos formas de compilar. Debug (<code>cargo run</code>) compila rápido pero sin optimizar. Release (<code>cargo run --release</code>) tarda más en compilar y el programa corre más rápido. Parecido a un build de desarrollo contra uno de producción. Para medir velocidad, usa release.</dd>
+
+<dt id="macro">Macro</dt>
+<dd>Código que escribe código antes de compilar. En Rust se reconoce por el <code>!</code> al final del nombre: <code>println!</code>, <code>eprintln!</code>. No es una función normal.</dd>
+
+<dt id="referencia">Referencia (<code>&amp;</code>, <code>&amp;mut</code>)</dt>
+<dd>Una forma de usar un valor sin quedártelo: lo pides prestado. <code>&amp;</code> presta para leer; <code>&amp;mut</code> presta para cambiar. Parecido a pasar un objeto en JavaScript, pero el compilador revisa el uso.</dd>
+
+<dt id="prestamo">Préstamo (borrow)</dt>
+<dd>El acto de crear una referencia: el dueño sigue siendo dueño y otro usa el valor un rato. Regla: una <code>&amp;mut</code> o varias <code>&amp;</code> a la vez, nunca las dos.</dd>
+<dd class="evitar">Evitar: "pasar por valor" para hablar de una referencia (eso copia o mueve el dato).</dd>
+
+<dt id="slice">Slice (<code>&amp;[u32]</code>)</dt>
+<dd>Una referencia a una parte (o todo) de una lista de valores, sin copiarla. En el proyecto, el buffer de píxeles que recibe <code>draw</code> es un <code>&amp;mut [u32]</code>.</dd>
+
+<dt id="option">Option (<code>Some</code> / <code>None</code>)</dt>
+<dd>Un tipo que dice "hay un valor (<code>Some(x)</code>) o no hay nada (<code>None</code>)". Parecido a <code>T | null</code> de TypeScript, pero el compilador te obliga a revisar el <code>None</code>. Ejemplo: <code>ready: Option&lt;Ready&gt;</code>.</dd>
+
+<dt id="if-let">if let</dt>
+<dd>Un <a href="#match">match</a> con un solo caso: ejecuta su bloque solo si el valor coincide con el patrón, y no hace nada en los demás casos. Ejemplo: <code>if let Some(t0) = self.tecla.take() { … }</code>.</dd>
+
+<dt id="take">.take()</dt>
+<dd>Método de <a href="#option">Option</a> que saca el valor y deja <code>None</code> en su lugar. Sirve para usar un valor una sola vez.</dd>
+</dl>
+</main>
+</body>
+</html>

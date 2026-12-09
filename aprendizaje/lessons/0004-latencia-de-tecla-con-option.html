@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 4: latencia de tecla con Option</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Latencia de tecla, con <code>Option</code></h1>
+<p><em>Lección 4 · 20 a 25 minutos</em></p>
+
+<p>En la <a href="0003-referencias-y-donde-se-va-el-tiempo.html">lección 3</a> viste que el hilo principal se queda bloqueado unos 11 ms dentro de <code>present</code> en cada <a href="../reference/glosario.html#frame">fotograma</a> (83% del tiempo). Pero eso es el tiempo <em>de un fotograma</em>. Cuando escribes, tú no sientes fotogramas: sientes cuánto tarda en aparecer la letra. Eso se llama <a href="../reference/glosario.html#latencia">latencia</a>, y hoy la vas a medir en tu propia terminal.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> que tu terminal imprima <code>latencia tecla …</code> cada vez que escribes una letra. Para eso aprendes un solo concepto de Rust: <code>Option</code> (<code>Some</code> / <code>None</code>).<br>
+<strong>Por qué importa:</strong> tu misión es una terminal rápida. Dan Luu midió la latencia de varias terminales y concluyó que <a href="https://danluu.com/term-latency/">la mayoría tiene latencia suficiente para empeorar la experiencia</a>, y que casi todos miden otra cosa (la velocidad de salida de texto). Sin este número no sabes si tu terminal está bien.</p>
+</div>
+
+<h2>1. Tiempo por fotograma no es latencia</h2>
+<p>Son dos medidas distintas:</p>
+<ul>
+<li><strong>Tiempo por fotograma</strong> (lecciones 2 y 3): cuánto cuesta dibujar una imagen. Tu <code>draw</code> ≈ 2 ms, tu <code>present</code> ≈ 11 ms.</li>
+<li><strong>Latencia de tecla</strong> (hoy): cuánto pasa desde que pulsas hasta que la letra está dibujada. Incluye el viaje completo, no solo el dibujo.</li>
+</ul>
+<p>Este es el viaje de una tecla en tu código. Arrancamos el reloj en el paso 1 y lo paramos al final del paso 8:</p>
+<pre><code>1. KeyboardInput llega a winit        main.rs:77
+2. input::key_bytes la convierte en bytes   input.rs:5
+3. r.pty.write manda los bytes al PTY   pty.rs:38
+4. zsh recibe la letra y la devuelve (eco)   (fuera de tu código)
+5. el hilo lector lee los bytes del PTY   pty.rs:26-31
+6. user_event: parser → grid, request_redraw   main.rs:57-65
+7. RedrawRequested: draw (≈ 2 ms)       main.rs:89
+8. buf.present() (≈ 11 ms)              main.rs:92   ← aquí paramos el reloj</code></pre>
+
+<h3>Honestidad sobre la medición</h3>
+<p>Este número es bueno, pero no es perfecto. Léelo con estas cinco reservas:</p>
+<ul>
+<li><strong>No incluye la pantalla.</strong> Cuando <code>present()</code> termina, la imagen todavía tiene que salir a los píxeles (<a href="../reference/glosario.html#scan-out">scan-out</a>: la pantalla se refresca poco a poco, y el panel tarda en cambiar de color). Eso no lo ves desde dentro del programa. Dan Luu tampoco: él midió <a href="https://danluu.com/term-latency/">"desde la pulsación hasta una captura interna de pantalla"</a> y avisa que eso es solo una parte de la latencia total. Por eso tu número es un mínimo: lo que sientes es algo más.</li>
+<li><strong>El teclado no pide el redibujo.</strong> Mira <span class="ref">main.rs:77-81</span>: <code>KeyboardInput</code> solo escribe en el PTY. Quien pide redibujar es <code>user_event</code> (<span class="ref">main.rs:63</span>), cuando llega el eco de zsh. También lo pide <code>Resized</code> (<span class="ref">main.rs:74</span>).</li>
+<li><strong>Puede cerrar con otro redibujo.</strong> Si ya había un redibujo pendiente (por ejemplo, por una salida anterior de zsh), puede ejecutarse <em>antes</em> de que llegue el eco. Entonces tu medición se cierra en un fotograma que todavía no tiene la letra, y sale un número demasiado bajo. Si ves un valor muy chico de vez en cuando, sospecha de esto.</li>
+<li><strong>zsh puede responder en varios pedazos.</strong> Con plugins o temas, a veces manda la letra y después más bytes. Medimos hasta el primer fotograma tras la tecla.</li>
+<li><strong>Si escribes muy rápido, solo cuenta la última tecla.</strong> Cada tecla nueva reemplaza a la anterior. Escribe con calma, una letra a la vez.</li>
+</ul>
+
+<h2>2. Un concepto: <code>Option&lt;T&gt;</code></h2>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-01-defining-an-enum.md">Enum <code>Option</code> (cap. 6.1)</a> y <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-03-if-let.md"><code>if let</code> (cap. 6.3)</a>.</span>
+<p>Para medir, necesitas guardar la hora de la tecla en algún sitio. Pero al arrancar no hay tecla todavía. ¿Cómo guardas "todavía nada"? En TypeScript escribirías <code>Instant | null</code>. En Rust no existe <code>null</code>: se usa <code>Option</code>.</p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>let tecla: number | null = null;
+
+tecla = performance.now();  // hay valor
+tecla = null;               // no hay</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>let mut tecla: Option&lt;Instant&gt; = None;
+
+tecla = Some(Instant::now()); // hay valor
+tecla = None;                 // no hay</code></pre></figure>
+</div>
+<p>Una <a href="../reference/glosario.html#option"><code>Option&lt;T&gt;</code></a> es una de dos cosas: <code>Some(valor)</code> o <code>None</code>. La diferencia con <code>T | null</code> es importante: en TypeScript puedes olvidar el <code>if</code> y fallar al ejecutar. En Rust el compilador <strong>no te deja usar el valor sin haber revisado el <code>None</code></strong>. Ya la usas en tu proyecto: <code>ready: Option&lt;Ready&gt;</code> (<span class="ref">main.rs:29</span>) y <code>key_bytes(…) -&gt; Option&lt;Vec&lt;u8&gt;&gt;</code> (<span class="ref">input.rs:5</span>).</p>
+
+<h3><code>if let</code>: un <code>match</code> con un solo caso</h3>
+<p>Ya sabes <a href="../reference/glosario.html#match"><code>match</code></a>: tiene que cubrir todos los casos. Si solo te importa el caso <code>Some</code>, escribir el <code>None =&gt; {}</code> cansa. Para eso existe <a href="../reference/glosario.html#if-let"><code>if let</code></a>: el libro lo describe como una forma más corta de escribir un <code>match</code> que solo atiende un patrón.</p>
+<div class="lado">
+<figure><figcaption>Con match</figcaption>
+<pre><code>match self.tecla {
+    Some(t0) =&gt; eprintln!("{:?}", t0.elapsed()),
+    None =&gt; {}
+}</code></pre></figure>
+<figure><figcaption>Con if let (igual)</figcaption>
+<pre><code>if let Some(t0) = self.tecla {
+    eprintln!("{:?}", t0.elapsed());
+}</code></pre></figure>
+</div>
+<p>Si hay <code>Some</code>, el valor queda en <code>t0</code> dentro del bloque. Si hay <code>None</code>, el bloque se salta.</p>
+
+<h3><code>.take()</code>: sacar el valor y dejar <code>None</code></h3>
+<p>Falta algo: cada tecla debe medirse <strong>una sola vez</strong>. Si nadie borra la hora guardada, el siguiente redibujo la usaría otra vez. El método <a href="https://doc.rust-lang.org/std/option/enum.Option.html#method.take"><code>.take()</code></a> hace justo eso: según la documentación, saca el valor de la <code>Option</code> y deja un <code>None</code> en su lugar. En JavaScript sería:</p>
+<pre><code>const t0 = tecla;   // saco el valor
+tecla = null;       // y dejo vacío
+if (t0 !== null) { /* mido */ }</code></pre>
+<p>En Rust son dos palabras: <code>if let Some(t0) = self.tecla.take()</code>.</p>
+
+<h2>3. El ejercicio: 4 cambios, 6 líneas nuevas</h2>
+<p>Trabajas en tu <code>src/main.rs</code>. No hace falta tocar otro archivo: <code>use std::time::Instant;</code> ya está en la línea 14.</p>
+<p><strong>Truco:</strong> haz los cambios <strong>de abajo hacia arriba</strong> (del 1 al 4). Así, cada línea que añades no mueve las que te faltan, y los números de esta lección valen tal cual están en tu archivo ahora.</p>
+
+<ol class="pasos">
+<li><strong>Dónde se crea <code>App</code></strong> (<span class="ref">main.rs:107</span>, dentro de <code>main</code>). Después de <code>ready: None,</code> añade una línea:
+<pre><code>        mods: ModifiersState::empty(),
+        ready: None,
+        tecla: None,          // nueva
+    };</code></pre>
+Todo valor nuevo empieza en <code>None</code>: todavía no hay tecla.</li>
+
+<li><strong>Después de <code>present</code></strong> (<span class="ref">main.rs:93</span>, dentro de <code>RedrawRequested</code>). Debajo del <code>eprintln!</code> añade 3 líneas:
+<pre><code>                buf.present().unwrap();
+                eprintln!("draw {:?} | present:{:?}",draw,p.elapsed());
+                if let Some(t0) = self.tecla.take() {                  // nueva
+                    eprintln!("latencia tecla {:?}", t0.elapsed());    // nueva
+                }                                                      // nueva</code></pre>
+Si hay una tecla guardada, la saca (queda <code>None</code>) y imprime cuánto pasó desde ella. Esto corre <strong>después</strong> de <code>present</code>: justo donde queríamos parar el reloj.</li>
+
+<li><strong>Cuando se manda una tecla al PTY</strong> (<span class="ref">main.rs:79</span>, dentro de <code>KeyboardInput</code>). Antes de <code>r.pty.write</code> añade una línea:
+<pre><code>                if let (Some(bytes), Some(r)) = (input::key_bytes(&amp;event, self.mods), &amp;mut self.ready) {
+                    self.tecla = Some(Instant::now());   // nueva
+                    r.pty.write(&amp;bytes);
+                }</code></pre>
+Está <em>dentro</em> del <code>if let</code>: solo se guarda la hora si de verdad hay bytes que mandar (soltar una tecla o pulsar Cmd no cuenta).</li>
+
+<li><strong>El campo</strong> (<span class="ref">main.rs:29</span>, dentro de <code>struct App</code>). Después de <code>ready</code> añade:
+<pre><code>    ready: Option&lt;Ready&gt;, // se crea en `resumed`, ...
+    tecla: Option&lt;Instant&gt;,   // nueva</code></pre>
+Es la hora de la última tecla que mandaste, o <code>None</code> si ya la mediste.</li>
+</ol>
+<p>Cuando termines, tu archivo queda así (números nuevos): campo en <span class="ref">main.rs:30</span>, <code>self.tecla = Some(…)</code> en <span class="ref">main.rs:80</span>, el bloque <code>if let … take()</code> en <span class="ref">main.rs:96-98</span> y <code>tecla: None,</code> en <span class="ref">main.rs:113</span>.</p>
+
+<h3>Un detalle de préstamos (repaso de <code>&amp;mut</code>)</h3>
+<p>En el paso 3 hay un <code>&amp;mut self.ready</code> vivo (es <code>r</code>) y, a la vez, escribes <code>self.tecla</code>. ¿No choca con la regla de "una sola <code>&amp;mut</code>"? No: tomaste prestado <strong>solo el campo <code>ready</code></strong>, y <code>tecla</code> es otro campo. Rust revisa los campos por separado cuando escribes <code>self.campo</code> directo. En cambio, llamar un método que pide todo <code>&amp;mut self</code> (como <code>self.fit()</code>) mientras <code>r</code> sigue en uso sí choca; lo comprobé y sale el error E0499 (abajo, en <em>¿No compila?</em>). Es la misma regla de la lección 3, aplicada a un caso real.</p>
+
+<h3>Ejecuta y anota</h3>
+<ol class="pasos">
+<li>Desde una terminal normal (no desde tu terminal nueva):
+<pre><code>cd ~/Desktop/dev/terminal
+cargo run --release</code></pre>
+Siempre <code>--release</code>: ya sabes por qué.</li>
+<li>En tu terminal nueva, escribe unas <strong>20 letras</strong>, una a una, con una pausa corta entre cada una (que dé tiempo al eco). Verás líneas <code>draw … | present:…</code> y, después de ellas, <code>latencia tecla …</code>.</li>
+<li><strong>Anota tres números:</strong> un valor típico, el más bajo y el más alto de <code>latencia tecla</code>. Dime también si algún valor te pareció raro.</li>
+</ol>
+
+<h3>Cómo leer tus resultados</h3>
+<p>No te voy a decir qué número deberías ver: es el tuyo. Compáralo con lo que ya mediste en tu máquina:</p>
+<ul>
+<li><code>draw</code> ≈ 2 ms y <code>present</code> ≈ 11 ms: un fotograma completo son unos 13 ms (lección 3).</li>
+<li>Presupuesto de un fotograma a 60 Hz: <a href="https://web.dev/articles/rendering-performance">16,6 ms</a>.</li>
+<li>Referencia de Dan Luu: en <a href="https://danluu.com/term-latency/">su tabla</a> (una Mac de 2014, con macOS 10.12) la mediana en reposo va de unos 6 ms (Terminal.app) a unos 44 ms (iTerm2). Es otra máquina y otra época; úsala solo como escala.</li>
+</ul>
+<p>Para interpretar tu número, hazte estas preguntas:</p>
+<ul>
+<li>¿Tu latencia es parecida al tiempo de <strong>un</strong> fotograma (draw + present)? Entonces casi todo es esperar a ese fotograma.</li>
+<li>¿Es de <strong>más de un</strong> fotograma? Pudo haber un redibujo en cola antes del tuyo, o zsh tardó. Mira los valores más altos con sospecha.</li>
+<li>¿Es <strong>menor</strong> que un fotograma? Puede ser el caso "cerró en un redibujo sin la letra" de la sección de honestidad. No lo celebres todavía.</li>
+</ul>
+<p>Lo importante: ya no hablas de fotogramas. Hablas de lo que siente quien escribe. Cuéntale tus tres números a Claude en tu sesión.</p>
+
+<h2>4. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas, de memoria. Una repasa <code>&amp;</code> y <code>&amp;mut</code> de la lección 3.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. Tu struct tiene el campo <code>tecla: Option&lt;Instant&gt;</code>. ¿Qué puede valer?</p>
+<button>Solo un Instant, y nunca puede faltar</button>
+<button>Some con un Instant, o también None</button>
+<button>Un Instant, o null igual que JS</button>
+<p class="expl" hidden><code>Option&lt;T&gt;</code> es <code>Some(valor)</code> o <code>None</code>. Rust no tiene <code>null</code>, y el compilador te obliga a pensar en el caso <code>None</code>.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">2. En <code>if let Some(t0) = self.tecla.take() { … }</code>, ¿cuándo corre el bloque?</p>
+<button>Siempre, haya o no haya valor</button>
+<button>Solo cuando tecla está en None</button>
+<button>Solo cuando tecla tiene un valor</button>
+<p class="expl" hidden><code>if let</code> es un <code>match</code> con un solo caso: el bloque corre solo si el patrón <code>Some(t0)</code> coincide. Con <code>None</code>, se salta.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">3. ¿Qué le pasa a <code>self.tecla</code> después de llamar <code>.take()</code>?</p>
+<button>Queda en None, sin ningún valor</button>
+<button>Conserva el valor, para el próximo</button>
+<button>Se borra el campo de la struct</button>
+<p class="expl" hidden><code>.take()</code> saca el valor y deja <code>None</code> en su lugar. Por eso cada tecla se mide una sola vez: el siguiente redibujo ya no encuentra nada.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">4. Tu <code>present</code> es de ~11 ms. ¿Qué mide la latencia de tecla, a diferencia del tiempo por fotograma?</p>
+<button>Cuánto tarda en dibujarse un fotograma de pantalla</button>
+<button>Cuántos fotogramas por segundo da tu terminal hoy</button>
+<button>Desde pulsar la tecla hasta verla en pantalla</button>
+<p class="expl" hidden>El tiempo por fotograma mide el dibujo. La latencia mide todo el viaje: tecla, PTY, zsh, hilo lector, grid, <code>draw</code> y <code>present</code>. Es lo que siente quien escribe.</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">5. (Lección 3) En <code>window_event(&amp;mut self, …)</code> escribes <code>self.tecla = Some(…)</code>. ¿Qué te permite el <code>&amp;mut</code>?</p>
+<button>Solo mirar self, sin poder cambiarlo nunca</button>
+<button>Cambiar los campos de self ahí mismo</button>
+<button>Quedarse con self y borrarlo al terminar</button>
+<p class="expl" hidden><code>&amp;mut</code> es un préstamo para cambiar: el dueño sigue siendo dueño, y tú puedes modificar sus campos. Con solo <code>&amp;self</code> no compilaría.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>5. Si algo falla</h2>
+<div class="callout">
+<p><strong>¿No compila?</strong> Lee el error de arriba abajo, como siempre. Estos son errores reales que salen con este cambio:</p>
+<ul>
+<li>Añadiste <code>tecla: None,</code> (paso 1) pero no el campo (paso 4). Rust dice <code>error[E0560]: struct `App` has no field named `tecla`</code>, con <code>`App` does not have this field</code>. Si además ya escribiste los pasos 2 y 3, salen también dos <code>error[E0609]: no field `tecla` on type `&amp;mut App`</code>. Solución: añade el campo del paso 4.</li>
+<li>Añadiste el campo (paso 4) pero no <code>tecla: None,</code> (paso 1). Rust dice <code>error[E0063]: missing field `tecla` in initializer of `App`</code> y marca <code>App {</code> con <code>missing `tecla`</code>.</li>
+<li>Escribiste <code>self.tecla = Instant::now();</code> sin <code>Some(…)</code>. Rust dice <code>error[E0308]: mismatched types</code> y <code>expected `Option&lt;Instant&gt;`, found `Instant`</code>, con <code>help: try wrapping the expression in `Some`</code>.</li>
+<li>Escribiste <code>if let t0 = self.tecla.take()</code> sin <code>Some(…)</code>. Rust dice <code>error[E0599]: no method named `elapsed` found for enum `Option<T>`</code>: <code>t0</code> sigue siendo la <code>Option</code> entera, no el <code>Instant</code>.</li>
+<li>Pusiste <code>self.fit();</code> dentro de ese <code>if let</code> con <code>r</code> aún en uso. Rust dice <code>error[E0499]: cannot borrow `*self` as mutable more than once at a time</code>.</li>
+</ul>
+<p><strong>Compila pero mide mal:</strong> si escribes <code>self.tecla</code> sin <code>.take()</code>, compila sin error (<code>Instant</code> se puede copiar), pero el valor nunca se borra: cada redibujo posterior vuelve a imprimir <code>latencia tecla</code>, medida desde una tecla vieja. Si ves líneas de más, revisa que tengas el <code>.take()</code>.</p>
+<p>Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Distinguir tiempo por fotograma de latencia de tecla, y decir qué incluye y qué no tu medición.</li>
+<li>Leer <code>Option&lt;T&gt;</code>: <code>Some(x)</code> o <code>None</code>, parecido a <code>T | null</code> pero con el compilador de tu lado.</li>
+<li>Usar <code>if let</code> como un <code>match</code> de un solo caso, y <code>.take()</code> para usar un valor una sola vez.</li>
+<li>Explicar por qué escribir <code>self.tecla</code> con <code>&amp;mut self.ready</code> vivo sí compila.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html#option">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>. Para repasar: <a href="0001-tu-primer-cambio-en-rust.html">lección 1</a>, <a href="0002-mide-antes-de-optimizar.html">lección 2</a> o <a href="0003-referencias-y-donde-se-va-el-tiempo.html">lección 3</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-01-defining-an-enum.md">El Lenguaje de Programación Rust (traducción al español), cap. 6.1: Enums, sección "El enum Option y sus ventajas sobre los valores null"</a>.<br>
+Lee esa sección (hacia el final del capítulo), unos 10 minutos. Si te queda tiempo, el <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-03-if-let.md">cap. 6.3 sobre <code>if let</code></a> es muy corto. Es el libro oficial, traducido por RustLangES. Si <a href="https://book.rustlang-es.org">book.rustlang-es.org</a> te da error, estos enlaces abren el texto en GitHub.</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Latencia: <a href="https://danluu.com/term-latency/">"Terminal latency", Dan Luu</a>. Presupuesto de fotograma: <a href="https://web.dev/articles/rendering-performance">web.dev, Rendering Performance</a>. Versión oficial en inglés: <a href="https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html">Defining an Enum</a>, <a href="https://doc.rust-lang.org/book/ch06-03-if-let.html"><code>if let</code></a>, y <a href="https://doc.rust-lang.org/std/option/enum.Option.html"><code>Option</code> en la biblioteca estándar</a>.</p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

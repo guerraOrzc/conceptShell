@@ -1,0 +1,170 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Cuaderno: mi terminal en Rust",
+    "subtitle": "Cada sesión deja una entrada. Haz clic en una sesión hecha para abrir su entrada.",
+    "locale": "es",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "backend": {
+          "label": "Hecho"
+        },
+        "frontend": {
+          "label": "Siguiente (aquí)"
+        },
+        "external": {
+          "label": "Por hacer"
+        }
+      }
+    },
+    "output": "index.html"
+  },
+  "lanes": [
+    {
+      "id": "ruta",
+      "label": "Línea de tiempo"
+    }
+  ],
+  "mainPath": [
+    "s1",
+    "e2",
+    "e3",
+    "e4",
+    "e5",
+    "e6"
+  ],
+  "nodes": [
+    {
+      "id": "s1",
+      "lane": "ruta",
+      "col": 0,
+      "type": "backend",
+      "label": "Sesión 1",
+      "sublabel": "2 a 7 dic 2026",
+      "tag": "Etapa 1",
+      "href": "0001-primera-terminal.html",
+      "explanation": "Terminal básica en CPU y lección 1: cambiar BG en src/grid.rs. Entrada: 0001-primera-terminal.html. Lección: ../lessons/0001-tu-primer-cambio-en-rust.html. Referencias: ../reference/glosario.html, rust-basico.html y mapa-de-la-terminal.html."
+    },
+    {
+      "id": "e2",
+      "lane": "ruta",
+      "col": 1,
+      "type": "frontend",
+      "label": "Etapa 2",
+      "sublabel": "GPU y medir (en curso)",
+      "tag": "Aquí",
+      "href": "0004-latencia-de-tecla.html",
+      "explanation": "Etapa en curso. Lección 2: medir con Instant, debug contra release. Lección 3: present ocupa el 83 % del fotograma (draw 2,2 ms, present 11,1 ms); referencias & y &mut. Entradas: 0002-mide-antes-de-optimizar.html y 0003-referencias-y-present.html. Lecciones: ../lessons/0002-mide-antes-de-optimizar.html y ../lessons/0003-referencias-y-donde-se-va-el-tiempo.html. Lección 4: latencia de tecla 17 ms (media), 78 % en present, shell ~1 ms; Option, if let y take. Entrada: 0004-latencia-de-tecla.html. Lección: ../lessons/0004-latencia-de-tecla-con-option.html. Falta: no esperar en present y GPU."
+    },
+    {
+      "id": "e3",
+      "lane": "ruta",
+      "col": 2,
+      "type": "external",
+      "label": "Etapa 3",
+      "sublabel": "Bloques (zsh OSC 133)"
+    },
+    {
+      "id": "e4",
+      "lane": "ruta",
+      "col": 3,
+      "type": "external",
+      "label": "Etapa 4",
+      "sublabel": "Editor de entrada"
+    },
+    {
+      "id": "e5",
+      "lane": "ruta",
+      "col": 4,
+      "type": "external",
+      "label": "Etapa 5",
+      "sublabel": "Paleta Cmd+P"
+    },
+    {
+      "id": "e6",
+      "lane": "ruta",
+      "col": 5,
+      "type": "external",
+      "label": "Etapa 6",
+      "sublabel": "IA (API de Claude)"
+    }
+  ],
+  "edges": [
+    {
+      "id": "a",
+      "from": "s1",
+      "to": "e2",
+      "label": "sigue"
+    },
+    {
+      "id": "b",
+      "from": "e2",
+      "to": "e3",
+      "label": "sigue"
+    },
+    {
+      "id": "c",
+      "from": "e3",
+      "to": "e4",
+      "label": "sigue"
+    },
+    {
+      "id": "d",
+      "from": "e4",
+      "to": "e5",
+      "label": "sigue"
+    },
+    {
+      "id": "e",
+      "from": "e5",
+      "to": "e6",
+      "label": "sigue"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Cómo usarlo",
+      "items": [
+        "Una entrada por sesión: qué aprendimos, qué cambiamos y por qué.",
+        "Después de la entrada, lee la lección y la referencia en aprendizaje/."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 1: dónde leer más",
+      "items": [
+        "lessons/0001-tu-primer-cambio-en-rust.html",
+        "reference/glosario.html",
+        "reference/rust-basico.html",
+        "reference/mapa-de-la-terminal.html"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 2: dónde leer más",
+      "items": [
+        "lessons/0002-mide-antes-de-optimizar.html",
+        "learning-records/0002-medir-antes-de-optimizar.md"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 3: dónde leer más",
+      "items": [
+        "lessons/0003-referencias-y-donde-se-va-el-tiempo.html",
+        "learning-records/0003-referencias-y-present-domina.md"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 4: dónde leer más",
+      "items": [
+        "lessons/0004-latencia-de-tecla-con-option.html",
+        "learning-records/0004-latencia-de-tecla.md"
+      ]
+    }
+  ]
+}

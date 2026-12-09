@@ -1,0 +1,66 @@
+/* Estilo común de todas las lecciones. Estilo Tufte: serif, ~65ch, notas al margen. */
+:root{--bg:#fffff8;--fg:#1a1a1a;--mut:#666;--acc:#8a3b12;--code:#f3f0e6;--box:#eef4ee;--line:#d8d4c4}
+@media (prefers-color-scheme:dark){:root{--bg:#15161a;--fg:#e6e3da;--mut:#9a978d;--acc:#e8a56b;--code:#22242b;--box:#1d2a22;--line:#3a3c44}}
+*{box-sizing:border-box}
+body{margin:0;padding:3rem 1.2rem;background:var(--bg);color:var(--fg);font:1.15rem/1.65 Georgia,"Palatino Linotype",serif}
+article,main{max-width:65ch;margin:0 auto;position:relative}
+h1{font-size:2.2rem;line-height:1.15;margin:0 0 .5em}
+h2{font-size:1.5rem;margin:2em 0 .4em}
+h3{font-size:1.15rem;font-style:italic;font-weight:400}
+a{color:var(--acc)}
+p,li{margin:.8em 0}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--code);border-radius:4px}
+code{padding:.1em .3em}
+pre{padding:1em;overflow-x:auto;border:1px solid var(--line)}
+pre code{padding:0;background:none}
+.callout{background:var(--box);border-left:4px solid var(--acc);padding:.2em 1em;margin:1.5em 0;border-radius:0 6px 6px 0}
+/* Nota al margen: en pantallas anchas sale a la derecha; en pequeñas va en línea. */
+.nota,.cita{font-size:.85rem;line-height:1.4;color:var(--mut)}
+@media (min-width:1100px){.nota,.cita{float:right;clear:right;width:18rem;margin:0 -20rem 1rem 0}}
+@media (max-width:1099px){.nota,.cita{display:block;border-left:2px solid var(--line);padding-left:.8em;margin:1em 0}}
+dl dt{font-weight:700;margin-top:1em}
+dl dd{margin:.2em 0 0}
+dl .evitar{color:var(--mut);font-size:.9rem}
+/* Quiz */
+.quiz{border:1px solid var(--line);border-radius:8px;padding:1em 1.2em;margin:1.5em 0}
+.quiz .q{font-weight:700;margin:0 0 .5em}
+.quiz button{display:block;width:100%;text-align:left;margin:.3em 0;padding:.5em .8em;font:inherit;font-size:1rem;color:inherit;background:var(--code);border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.quiz button:hover:not(:disabled),.quiz button:focus-visible{border-color:var(--acc);outline:2px solid var(--acc)}
+.quiz button:disabled{cursor:default}
+.quiz button.ok{border-color:#2e8b57;background:color-mix(in srgb,#2e8b57 25%,transparent)}
+.quiz button.mal{border-color:#c0392b;background:color-mix(in srgb,#c0392b 25%,transparent)}
+.quiz .expl{margin-top:.6em;font-size:.95rem}
+.quiz-score{font-weight:700;margin:1em 0}
+@media print{
+  :root{--bg:#fff;--fg:#000;--mut:#444;--code:#f2f2f2;--box:#f2f2f2;--acc:#000}
+  body{padding:0;font-size:11pt}
+  .nota,.cita{float:none;width:auto;margin:.5em 0}
+  pre,.callout,.quiz{break-inside:avoid}
+  a{text-decoration:none}
+  .quiz button{display:none}
+}
+/* Comparación lado a lado (TS a la izquierda, Rust a la derecha). Uso: <div class="lado"><figure>…</figure><figure>…</figure></div> */
+.lado{display:grid;grid-template-columns:1fr 1fr;gap:.8em;margin:1.2em 0}
+.lado figure{margin:0;min-width:0}
+.lado figcaption{font-size:.8rem;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.lado pre{margin:.2em 0 0;font-size:.8em}
+@media (max-width:700px){.lado{grid-template-columns:1fr}}
+/* Pasos numerados del ejercicio y caja "Fuente principal" */
+.fuente{border:2px solid var(--acc);border-radius:8px;padding:.2em 1em;margin:2em 0}
+.pasos{padding-left:1.4em}
+.pasos li::marker{font-weight:700;color:var(--acc)}
+.ref{font-size:.8em;color:var(--mut);font-family:ui-monospace,Menlo,monospace}
+@media print{.lado{break-inside:avoid}.lado pre{font-size:.75em}}
+/* Portada del cuaderno: etapas y listas de enlaces */
+.sub{color:var(--mut);margin:0 0 1.5em}
+.etapas{list-style:none;padding:0;margin:.6em 0;display:grid;gap:.35em}
+.etapas li{margin:0;display:grid;grid-template-columns:2rem 1fr;align-items:baseline}
+.etapas .n{font:700 .85rem ui-monospace,Menlo,monospace;color:var(--mut)}
+.etapas .hecho .n,.etapas .sig .n{color:var(--acc)}
+.etapas .sig{font-weight:700}
+.etapas .pend{color:var(--mut)}
+.entrada{border:1px solid var(--line);border-radius:8px;padding:.1em 1em;margin:1em 0}
+.entrada .enlaces{font-size:.95rem}
+.enlaces a+a::before{content:" · ";color:var(--mut)}
+.compacta li{margin:.3em 0}
+@media print{.entrada{break-inside:avoid}}
