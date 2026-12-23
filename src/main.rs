@@ -1,10 +1,11 @@
+mod gpu;
 mod grid;
 mod input;
 mod pty;
 mod render;
 
 use grid::Grid;
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -16,7 +17,7 @@ use std::time::Instant;
 
 struct Ready {
     window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    gpu: gpu::Gpu,
     font: render::Font,
     pty: pty::Pty,
 }
@@ -46,11 +47,10 @@ impl ApplicationHandler<Vec<u8>> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let attrs = Window::default_attributes().with_title("terminal").with_inner_size(LogicalSize::new(800, 500));
         let window = Arc::new(el.create_window(attrs).unwrap());
-        let context = softbuffer::Context::new(window.clone()).unwrap();
-        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
+        let gpu = gpu::Gpu::new(window.clone());
         let font = render::Font::new(16.0 * window.scale_factor() as f32);
         let pty = pty::Pty::spawn(80, 24, self.proxy.clone());
-        self.ready = Some(Ready { window, surface, font, pty });
+        self.ready = Some(Ready { window, gpu, font, pty });
         self.fit();
     }
 
@@ -84,15 +84,17 @@ impl ApplicationHandler<Vec<u8>> for App {
             WindowEvent::RedrawRequested => {
                 let Some(r) = &mut self.ready else { return };
                 let size = r.window.inner_size();
-                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-                r.surface.resize(w, h).unwrap();
-                let mut buf = r.surface.buffer_mut().unwrap();
+                if size.width == 0 || size.height == 0 { return }
+                r.gpu.resize(size.width, size.height);
                 let t = Instant::now();
-                r.font.draw(&mut buf, size.width as usize, &self.grid);
+                r.font.draw(&mut r.gpu.buf, size.width as usize, &self.grid);
                 let draw = t.elapsed();
-                let p = Instant::now(); 
-                buf.present().unwrap();
-                eprintln!("draw {:?} | present:{:?}",draw,p.elapsed());
+                // filas de texto sucias -> filas de píxeles (cada fila de texto mide `ch` píxeles)
+                let filas = self.grid.filas_sucias().map(|f| f.start * r.font.ch..f.end * r.font.ch).unwrap_or(0..0);
+                let n = filas.len();
+                let Some((acquire, gpu)) = r.gpu.present(filas) else { return };
+                eprintln!("draw {:?} | acquire {:?} | gpu {:?} | filas px {}", draw, acquire, gpu, n);
+
                 if let Some(t0) = self.tecla.take(){
                     eprintln!("latencia tecla {:?}", t0.elapsed());
                 }

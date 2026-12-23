@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "diagram_type": "waterfall",
+  "meta": {
+    "title": "DESPUÉS (wgpu): present solo encola; la espera queda fuera",
+    "subtitle": "Tiempos ilustrativos: medias de la sesión 5 (Fifo 6,6 ms). La espera al vsync va de 0 a 16,6 ms; aquí se dibuja una de ejemplo.",
+    "locale": "es",
+    "evidence": "illustrative",
+    "unit": "ms",
+    "quality_profile": "showcase"
+  },
+  "spans": [
+    { "id": "crono", "name": "El cronómetro mide hasta aquí (se para)", "service": "main.rs", "start": 0, "end": 6.6, "emphasis": true, "detail": "t0.elapsed() corre justo después de queue.present, que solo encola el frame." },
+    { "id": "tecla", "name": "Tecla, shell y parser", "service": "pty.rs", "start": 0, "duration": 1.1, "parent": "crono", "detail": "Igual que antes." },
+    { "id": "draw", "name": "draw (CPU)", "service": "render.rs", "start": 1.1, "duration": 2.5, "parent": "crono", "detail": "Igual que antes." },
+    { "id": "gpu", "name": "write_texture, render pass, present (encola)", "service": "gpu.rs", "start": 3.6, "duration": 3.0, "parent": "crono", "detail": "Es el tiempo gpu de 2 a 4 ms. present NO espera." },
+    { "id": "espera", "name": "Esperar al vsync (FUERA del cronómetro)", "service": "pantalla", "start": 6.6, "duration": 10, "emphasis": true, "detail": "Hasta 16,6 ms en Fifo. Nadie la mide, pero tu ojo la espera." },
+    { "id": "visible", "name": "Visible en pantalla", "service": "pantalla", "start": 16.6, "duration": 0.5, "detail": "Aquí está la latencia real, mayor que 6,6 ms." }
+  ]
+}

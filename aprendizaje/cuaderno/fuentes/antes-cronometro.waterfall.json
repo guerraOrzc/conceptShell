@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "diagram_type": "waterfall",
+  "meta": {
+    "title": "ANTES (softbuffer): present espera a la pantalla",
+    "subtitle": "Tiempos ilustrativos a partir de las medias de la sesión 4 (shell 1,1, draw 2,65, present 13,2 ms).",
+    "locale": "es",
+    "evidence": "illustrative",
+    "unit": "ms",
+    "quality_profile": "showcase"
+  },
+  "spans": [
+    { "id": "crono", "name": "El cronómetro mide hasta aquí (se para)", "service": "main.rs", "start": 0, "end": 16.96, "emphasis": true, "detail": "t0.elapsed() corre después de present. Como present bloqueaba hasta que la pantalla estaba lista, la espera SÍ cuenta." },
+    { "id": "tecla", "name": "Tecla, shell y parser", "service": "pty.rs", "start": 0, "duration": 1.1, "parent": "crono", "detail": "Medio ms de ida; es poco." },
+    { "id": "draw", "name": "draw (CPU)", "service": "render.rs", "start": 1.1, "duration": 2.65, "parent": "crono", "detail": "font.draw llena el Vec<u32>." },
+    { "id": "present", "name": "present: BLOQUEA hasta el vsync", "service": "softbuffer", "start": 3.75, "duration": 13.21, "parent": "crono", "detail": "El hilo principal queda detenido esperando a la pantalla." },
+    { "id": "visible", "name": "Visible en pantalla", "service": "pantalla", "start": 16.96, "duration": 0.5, "detail": "El píxel se ve justo al terminar present." }
+  ]
+}

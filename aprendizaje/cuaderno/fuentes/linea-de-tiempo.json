@@ -55,8 +55,8 @@
       "label": "Etapa 2",
       "sublabel": "GPU y medir (en curso)",
       "tag": "Aquí",
-      "href": "0004-latencia-de-tecla.html",
-      "explanation": "Etapa en curso. Lección 2: medir con Instant, debug contra release. Lección 3: present ocupa el 83 % del fotograma (draw 2,2 ms, present 11,1 ms); referencias & y &mut. Entradas: 0002-mide-antes-de-optimizar.html y 0003-referencias-y-present.html. Lecciones: ../lessons/0002-mide-antes-de-optimizar.html y ../lessons/0003-referencias-y-donde-se-va-el-tiempo.html. Lección 4: latencia de tecla 17 ms (media), 78 % en present, shell ~1 ms; Option, if let y take. Entrada: 0004-latencia-de-tecla.html. Lección: ../lessons/0004-latencia-de-tecla-con-option.html. Falta: no esperar en present y GPU."
+      "href": "0006-sube-solo-lo-que-cambio.html",
+      "explanation": "Etapa en curso. Lección 2: medir con Instant, debug contra release. Lección 3: present ocupa el 83 % del fotograma (draw 2,2 ms, present 11,1 ms); referencias & y &mut. Entradas: 0002-mide-antes-de-optimizar.html y 0003-referencias-y-present.html. Lecciones: ../lessons/0002-mide-antes-de-optimizar.html y ../lessons/0003-referencias-y-donde-se-va-el-tiempo.html. Lección 4: latencia de tecla 17 ms (media), 78 % en present, shell ~1 ms; Option, if let y take. Entrada: 0004-latencia-de-tecla.html. Lección: ../lessons/0004-latencia-de-tecla-con-option.html. Lección 5: wgpu solo para presentar; latencia medida 17 a 6,5 ms (el cronómetro cambió: present ya no espera); Fifo 6,6 ms e Immediate 6,2 ms; enums. Entrada: 0005-gpu-fifo-vs-immediate.html. Lección: ../lessons/0005-enums-y-modos-de-presentar.html. Lección 6: subir solo las filas que cambiaron; gpu ~3,7 a ~1,0 ms y latencia de tecla ~7,2 a ~4,5 ms; Range, slices, ? con Option. Entrada: 0006-sube-solo-lo-que-cambio.html. Lección: ../lessons/0006-sube-solo-lo-que-cambio.html. Falta: dibujar solo filas sucias y medir con video en cámara lenta."
     },
     {
       "id": "e3",
@@ -164,6 +164,22 @@
       "items": [
         "lessons/0004-latencia-de-tecla-con-option.html",
         "learning-records/0004-latencia-de-tecla.md"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 5: dónde leer más",
+      "items": [
+        "lessons/0005-enums-y-modos-de-presentar.html",
+        "learning-records/0005-gpu-fifo-vs-immediate.md"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Sesión 6: dónde leer más",
+      "items": [
+        "lessons/0006-sube-solo-lo-que-cambio.html",
+        "learning-records/0006-sube-solo-lo-que-cambio.md"
       ]
     }
   ]

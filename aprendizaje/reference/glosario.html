@@ -70,8 +70,23 @@
 <dt id="scan-out">Scan-out (refresco de pantalla)</dt>
 <dd>El momento en que la pantalla lee la imagen y la pinta en el panel, línea por línea, al ritmo de su frecuencia (por ejemplo 60 Hz). Ocurre después de <code>present()</code> y no se puede medir desde dentro del programa.</dd>
 
-<dt>CPU y GPU</dt>
+<dt id="gpu">CPU y GPU</dt>
 <dd>La CPU es el procesador general del computador. La GPU es un procesador hecho para hacer muchas tareas parecidas a la vez, como pintar miles de píxeles. La etapa 1 dibuja con la CPU; la etapa 2 pasa a la GPU.</dd>
+<dt id="fifo">PresentMode::Fifo</dt>
+<dd>Modo de presentar de wgpu ("Vsync On"): las imágenes esperan en una cola y salen en cada refresco de la pantalla. No hay <a href="#tearing">tearing</a>, pero pedir la siguiente textura puede bloquearse hasta que haya hueco. Es el modo por defecto y existe en todas las plataformas.</dd>
+
+<dt id="immediate">PresentMode::Immediate</dt>
+<dd>Modo de presentar de wgpu ("Vsync Off"): sin cola, la imagen pasa al frente en cuanto se presenta. Puede haber <a href="#tearing">tearing</a>. En tu Mac es el otro modo disponible junto con <a href="#fifo">Fifo</a>; <code>Mailbox</code> no está.</dd>
+<dd class="evitar">Evitar: llamarlo "más rápido" sin medir.</dd>
+
+<dt id="tearing">Tearing</dt>
+<dd>Ver, en una misma pantalla, parte de una imagen vieja y parte de la nueva, con un corte horizontal. Pasa cuando la imagen cambia mientras la pantalla se refresca.</dd>
+
+<dt id="textura">Textura</dt>
+<dd>Una imagen guardada en la memoria de la GPU. En tu proyecto, cada fotograma copia el <code>Vec&lt;u32&gt;</code> a una textura y la GPU la pinta en la ventana.</dd>
+
+<dt id="wgpu">wgpu</dt>
+<dd>La crate de Rust que habla con la <a href="#gpu">GPU</a>. Desde la etapa 2 entrega tus fotogramas a la pantalla en lugar de <code>softbuffer</code>. Hoy solo la usas para <em>presentar</em>.</dd>
 </dl>
 
 <h2>Rust</h2>
@@ -130,6 +145,14 @@
 
 <dt id="take">.take()</dt>
 <dd>Método de <a href="#option">Option</a> que saca el valor y deja <code>None</code> en su lugar. Sirve para usar un valor una sola vez.</dd>
+<dt id="enum">enum</dt>
+<dd>Un tipo cuyo valor es <strong>una sola</strong> de varias variantes. Parecido a una unión de textos de TypeScript (<code>"Fifo" | "Immediate"</code>), pero las variantes pueden llevar datos. Ejemplos: <code>PresentMode</code>, <a href="#option">Option</a>, <a href="#result">Result</a>.</dd>
+
+<dt id="result">Result (<code>Ok</code> / <code>Err</code>)</dt>
+<dd>Un <a href="#enum">enum</a> que dice "salió bien con un valor (<code>Ok(x)</code>) o falló con un error (<code>Err(e)</code>)". Ejemplo: <code>std::env::var("PRESENT")</code>. Parecido a una unión discriminada <code>{ ok: true, valor } | { ok: false, error }</code>.</dd>
+
+<dt id="variable-de-entorno">Variable de entorno</dt>
+<dd>Un valor con nombre que el sistema le pasa a un programa al arrancar. Se pone delante del comando: <code>PRESENT=immediate cargo run --release</code>. En JavaScript: <code>process.env.PRESENT</code>.</dd>
 </dl>
 </main>
 </body>

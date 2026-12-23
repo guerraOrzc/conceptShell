@@ -21,3 +21,7 @@ Plan del proyecto (`../`):
 6. IA (API de Claude).
 
 Archivos del espacio: `reference/mapa-de-la-terminal.html` (mapa general), `reference/glosario.html` (glosario). Todas las lecciones usan `assets/curso.css` y `assets/quiz.js`.
+
+Próxima lección (preparada, aún no hecha):
+
+- 0007 "dibuja solo las filas que cambiaron": `draw` repinta solo las filas sucias (la misma idea de 0006, un paso antes; `draw` ~2.5 ms ya cuesta más que `gpu` ~1 ms). Alternativa aún abierta: medir de extremo a extremo con video en cámara lenta (240 fps). Después de la lección: learning record 0007 y entrada de cuaderno. Lección 0006 hecha (2026-12-09; record y cuaderno escritos).

@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 5: enums y modos de presentar</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Enums y modos de presentar</h1>
+<p><em>Lección 5 · 20 a 25 minutos</em></p>
+
+<p>En la <a href="0004-latencia-de-tecla-con-option.html">lección 4</a> mediste que tu tecla tarda unos 17 ms en verse, y que casi todo (13,2 ms) es la espera dentro de <code>present</code>. Desde entonces, Claude cambió <strong>cómo llega la imagen a la pantalla</strong>. Hoy tú eliges cómo, y mides si ayuda.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> elegir el modo de presentar con una variable de entorno (<code>PRESENT=immediate</code>) y comparar dos números reales: latencia con <code>Fifo</code> y con <code>Immediate</code>. Para eso aprendes un solo concepto de Rust: <code>enum</code>.<br>
+<strong>Por qué importa:</strong> tu misión es una terminal rápida. Si la espera de 13 ms es la pantalla esperando su refresco, este modo es la palanca que más puede moverla.</p>
+</div>
+
+<h2>1. Qué cambió (y cómo verlo)</h2>
+<p>Cuatro líneas para entenderlo:</p>
+<ul>
+<li>La <strong>CPU sigue dibujando</strong> la cuadrícula en un <code>Vec&lt;u32&gt;</code>, igual que antes (<code>draw</code>).</li>
+<li>Antes, la crate <code>softbuffer</code> entregaba ese buffer a la pantalla. Ahora lo hace <a href="../reference/glosario.html#wgpu"><code>wgpu</code></a>.</li>
+<li>La <a href="../reference/glosario.html#gpu">GPU</a> <strong>no dibuja el texto</strong>: solo recibe la imagen ya hecha y la entrega.</li>
+<li>Lo nuevo es que wgpu te deja elegir <em>cuándo</em> se entrega. Eso es el modo de presentar.</li>
+</ul>
+<p>El camino de cada fotograma ahora es este (todo en <span class="ref">src/gpu.rs</span>, función <code>present</code>):</p>
+<pre><code>draw (CPU, ≈ 2 ms)            main.rs        el Vec&lt;u32&gt; queda lleno de píxeles
+   ↓
+write_texture                  gpu.rs         copia el Vec a una textura de la GPU
+   ↓
+render pass (1 triángulo)      gpu.rs         la GPU pinta la textura en la ventana
+   ↓
+present                        gpu.rs         entrega la imagen   ← aquí actúa el modo</code></pre>
+
+<h3>Mira lo que Claude cambió: <code>git status</code> y <code>git diff --stat</code></h3>
+<p>No tienes que aprender todo <code>git</code> hoy. Solo dos comandos para <em>leer</em> cambios, desde tu carpeta del proyecto:</p>
+<pre><code>cd ~/Desktop/dev/terminal
+git status
+git diff --stat</code></pre>
+<p><a href="https://git-scm.com/docs/git-status"><code>git status</code></a> lista los archivos que cambiaron o son nuevos (<code>M</code> = modificado, <code>??</code> = nuevo, todavía sin seguimiento). <a href="https://git-scm.com/docs/git-diff"><code>git diff --stat</code></a> resume cuántas líneas cambió cada archivo (<code>+</code> añadidas, <code>-</code> quitadas). Deberías ver algo así (los números pueden variar un poco):</p>
+<pre><code>$ git status --short
+ M Cargo.lock
+ M Cargo.toml
+ M README.md
+ M src/main.rs
+?? src/gpu.rs
+
+$ git diff --stat
+ Cargo.lock  | 848 +++++++++++++++++++++++++++++-----
+ Cargo.toml  |   4 +-
+ README.md   |   5 +-
+ src/main.rs |  22 +-
+ 4 files changed, 742 insertions(+), 137 deletions(-)</code></pre>
+<p>Léelo así: <code>Cargo.lock</code> es enorme porque <code>wgpu</code> trae muchas dependencias (no lo lees, lo genera Cargo). <code>Cargo.toml</code> cambió poco: entró <code>wgpu</code>, salió <code>softbuffer</code>. <code>src/main.rs</code> tiene solo 22 líneas. Y <code>src/gpu.rs</code> sale con <code>??</code> porque es un archivo nuevo, por eso no aparece en <code>--stat</code>. Para ver las líneas exactas de un archivo: <code>git diff src/main.rs</code> (las <code>-</code> son las que había, las <code>+</code> las nuevas). Estás en la rama <code>etapa-2-wgpu</code>, así que nada de esto toca tu rama anterior.</p>
+
+<h2>2. Qué significan los modos</h2>
+<span class="cita">Docs: <a href="https://docs.rs/wgpu/31.0.1/wgpu/enum.PresentMode.html"><code>PresentMode</code> en wgpu 31.0.1</a>, la versión de tu <code>Cargo.lock</code>.</span>
+<p>La documentación de wgpu describe <code>PresentMode</code> como el momento y la cola con que los fotogramas se muestran al usuario. Los dos que usarás:</p>
+<ul>
+<li><strong><a href="../reference/glosario.html#fifo"><code>Fifo</code></a></strong> ("Vsync On"). Los fotogramas esperan en una cola; en cada pausa vertical de la pantalla (<em>vertical blanking</em>), el sistema saca uno para mostrarlo. La doc dice: <em>"No tearing will be observed"</em> y que <code>get_current_texture()</code> <strong>se bloquea</strong> hasta que haya un hueco en la cola. Es el modo por defecto, y funciona en todas las plataformas.</li>
+<li><strong><a href="../reference/glosario.html#immediate"><code>Immediate</code></a></strong> ("Vsync Off"). No hay cola: en cuanto se ejecuta <code>present</code>, la imagen pasa al frente, <em>"immediately"</em>. La doc dice: <em>"Tearing can be observed"</em>. El <a href="../reference/glosario.html#tearing"><em>tearing</em></a> es ver a la vez, en una misma pantalla, parte de un fotograma viejo y parte del nuevo, con un corte horizontal.</li>
+</ul>
+<p>Hay más (<code>Mailbox</code>, <code>FifoRelaxed</code>, <code>Auto*</code>), pero <strong><code>Mailbox</code> no existe en tu Mac</strong>: al arrancar tu programa imprime <code>present modes soportados: [Fifo, Immediate]</code>. Cada modo depende del sistema; por eso <code>gpu.rs</code> pregunta qué modos hay y, si el tuyo no está, vuelve a <code>Fifo</code>.</p>
+
+<h2>3. Un concepto: <code>enum</code></h2>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-01-defining-an-enum.md">Definiendo un Enum (cap. 6.1)</a>. El libro dice que los enums te permiten decir que un valor <em>es uno de un conjunto de posibles valores</em>.</span>
+<p>Un <a href="../reference/glosario.html#enum"><code>enum</code></a> es un tipo cuyo valor es <strong>una sola</strong> de varias variantes. <code>PresentMode</code> es uno: en la doc aparece como <code>pub enum PresentMode { AutoVsync, AutoNoVsync, Fifo, FifoRelaxed, Immediate, Mailbox }</code>. En TypeScript, lo más cercano es una unión de textos:</p>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>type PresentMode =
+  | "Fifo"
+  | "Immediate"
+  | "Mailbox";
+
+const modo: PresentMode = "Fifo";</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>enum PresentMode {
+    Fifo,
+    Immediate,
+    Mailbox,
+}
+
+let modo = PresentMode::Fifo;</code></pre></figure>
+</div>
+<p>Una diferencia útil: en Rust las variantes pueden <strong>llevar datos</strong>, como una unión discriminada de TypeScript. Y ya usas dos enums de esa clase sin saberlo:</p>
+<ul>
+<li><code>Option&lt;T&gt;</code> (lección 4) es <code>Some(valor)</code> o <code>None</code>.</li>
+<li><a href="../reference/glosario.html#result"><code>Result&lt;T, E&gt;</code></a> es <code>Ok(valor)</code> o <code>Err(error)</code> (<a href="https://doc.rust-lang.org/std/result/enum.Result.html">docs</a>). Lo devuelve <a href="https://doc.rust-lang.org/std/env/fn.var.html"><code>std::env::var</code></a>, que lee una <a href="../reference/glosario.html#variable-de-entorno">variable de entorno</a>: da <code>Err</code> si la variable no existe.</li>
+</ul>
+<div class="lado">
+<figure><figcaption>TypeScript</figcaption>
+<pre><code>type Result&lt;T, E&gt; =
+  | { ok: true;  valor: T }
+  | { ok: false; error: E };
+
+// process.env.PRESENT ?? ""</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>enum Result&lt;T, E&gt; {
+    Ok(T),
+    Err(E),
+}
+
+// std::env::var("PRESENT")</code></pre></figure>
+</div>
+<p>Un <code>match</code> funciona como ya viste en la lección 1: tiene que cubrir <strong>todos</strong> los casos. Con un enum, el compilador revisa que no falte ninguna variante. Con un texto (<code>&amp;str</code>) no puede, porque hay infinitos textos posibles; entonces necesitas <code>_</code>, "cualquier otro". El compilador lo dice así: <em>"`&amp;str` cannot be matched exhaustively, so a wildcard `_` is necessary"</em>.</p>
+
+<h2>4. El ejercicio: una función, 6 líneas</h2>
+<p>Abre <span class="ref">src/gpu.rs</span>. Las líneas 4 y 5 son:</p>
+<pre><code>// Lección 5: aquí eliges el modo de presentar (tú lo escribes)
+fn modo_present() -&gt; wgpu::PresentMode { wgpu::PresentMode::Fifo }</code></pre>
+<p>Reemplaza la <strong>línea 5</strong> (la función entera) por esto:</p>
+<pre><code>fn modo_present() -&gt; wgpu::PresentMode {
+    let modo = std::env::var("PRESENT").unwrap_or_default();
+    match modo.as_str() {
+        "immediate" =&gt; wgpu::PresentMode::Immediate,
+        _ =&gt; wgpu::PresentMode::Fifo,
+    }
+}</code></pre>
+<p>Línea por línea:</p>
+<ul>
+<li><code>std::env::var("PRESENT")</code> devuelve un <code>Result</code>: <code>Ok(texto)</code> si la variable existe, <code>Err</code> si no.</li>
+<li><code>.unwrap_or_default()</code> saca el valor de un <code>Ok</code>, y si es <code>Err</code> da el valor por defecto del tipo, que para <code>String</code> es <code>""</code>. En JS: <code>process.env.PRESENT ?? ""</code>. (<a href="https://doc.rust-lang.org/std/result/enum.Result.html#method.unwrap_or_default">doc</a>)</li>
+<li><code>.as_str()</code> convierte el <code>String</code> (dueño de su texto) en un <code>&amp;str</code> (un préstamo para <em>leer</em> ese texto, como el <code>&amp;</code> de la lección 3). <code>match</code> compara con textos literales, que son <code>&amp;str</code>. (<a href="https://doc.rust-lang.org/std/string/struct.String.html#method.as_str">doc</a>)</li>
+<li>Si el texto es <code>"immediate"</code> devuelve <code>Immediate</code>. Cualquier otra cosa (incluido vacío) devuelve <code>Fifo</code>. Sin variable, todo queda como antes.</li>
+</ul>
+<p>Pruébalo antes de medir: <code>cargo build --release</code>. Debe compilar sin avisos (<em>warnings</em>). Lo probé con una copia del proyecto y así fue.</p>
+
+<h2>5. Mide: tu ventana real, dos veces</h2>
+<p>Esto importa: mide <strong>tú, con la ventana enfocada</strong>. Las pruebas automáticas de Claude no reprodujeron la espera, así que tus números son los que cuentan. Las dos corridas siguen el mismo guion:</p>
+<ol class="pasos">
+<li>Desde una terminal normal (no desde tu terminal nueva):
+<pre><code>cd ~/Desktop/dev/terminal
+cargo run --release</code></pre></li>
+<li><strong>Haz clic en la ventana</strong> de tu terminal, para darle el foco.</li>
+<li>Escribe unas <strong>30 letras</strong>, despacio, una a una (como en la lección 4).</li>
+<li>Luego <strong>mantén una tecla pulsada 2 segundos</strong>. Mira si las líneas <code>draw | acquire | gpu</code> salen a un ritmo parejo.</li>
+<li>Anota: un valor típico de <code>latencia tecla</code>, de <code>acquire</code> y de <code>gpu</code>.</li>
+<li>Cierra la ventana y repite todo con el otro modo:
+<pre><code>PRESENT=immediate cargo run --release</code></pre>
+<code>PRESENT=immediate</code> delante del comando vale solo para esa ejecución (como <code>PORT=3000 npm run dev</code>).</li>
+</ol>
+<p>Rellena esta tabla (la columna <em>softbuffer</em> es tu medición de la lección 4, con otra tubería):</p>
+<table>
+<thead><tr><th></th><th>softbuffer (lección 4)</th><th>wgpu Fifo</th><th>wgpu Immediate</th></tr></thead>
+<tbody>
+<tr><td><code>latencia tecla</code></td><td>≈ 17 ms</td><td>___ ms</td><td>___ ms</td></tr>
+<tr><td><code>present</code> (viejo) / <code>acquire</code></td><td>13,2 ms</td><td>___ ms</td><td>___ ms</td></tr>
+<tr><td><code>gpu</code></td><td>no existía</td><td>___ ms</td><td>___ ms</td></tr>
+<tr><td>¿Ves tearing?</td><td>no aplica</td><td>sí / no</td><td>sí / no</td></tr>
+</tbody>
+</table>
+
+<h3>Cómo leer tus resultados</h3>
+<p>No te digo qué vas a ver: es tu máquina (un M2 con pantalla de 60 Hz, un fotograma = 16,6 ms). Estas son las formas posibles:</p>
+<ul>
+<li><strong>La espera se mudó a <code>acquire</code>.</strong> Con <code>Fifo</code> la doc dice que <code>get_current_texture()</code> se bloquea hasta que haya hueco. Si <code>acquire</code> es grande y <code>gpu</code> chico, el modo no quitó la espera: solo cambió dónde la ves. La latencia sería parecida a los ~17 ms de antes.</li>
+<li><strong>La espera desapareció.</strong> Con <code>Immediate</code>, si <code>acquire</code> y <code>gpu</code> bajan mucho y <code>latencia tecla</code> baja, ya no esperas al refresco. Aun así, tu medición no incluye el <a href="../reference/glosario.html#scan-out">scan-out</a>: sigue siendo un mínimo.</li>
+<li><strong>Immediate muestra tearing.</strong> Para verlo, genera mucho movimiento: escribe <code>seq 1 100000</code> y Enter, y mira el texto que corre. Un tearing es un corte horizontal donde arriba hay texto de un fotograma y abajo de otro. Si no lo ves, no concluyas que no existe: dilo tal cual.</li>
+<li><strong>Nada cambia entre los dos modos.</strong> También es un resultado: dice que la espera no viene de ese modo. Anótalo y díselo a Claude.</li>
+</ul>
+<p>Los números fuera de lo normal no son errores: son datos. Si un valor te parece raro, anótalo con una frase de qué hacías.</p>
+
+<h3>Comprueba los colores</h3>
+<p>El fondo debe seguir siendo <strong>azul marino</strong> (<code>0x0b2a4a</code>, el <code>BG</code> de <span class="ref">grid.rs:4</span>). Si lo ves <strong>café o rojizo</strong>, avísale a Claude: significa que rojo y azul están cambiados (orden de bytes). Pasa con los dos modos, no depende de lo que escribiste hoy.</p>
+
+<h2>6. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas, de memoria. La última repasa <code>Option</code> y <code>.take()</code> de la lección 4.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. <code>PresentMode</code> puede ser <code>Fifo</code>, <code>Immediate</code> o <code>Mailbox</code>. ¿Qué tipo es?</p>
+<button>Un struct que guarda las tres variantes juntas</button>
+<button>Un enum que vale una sola variante cada vez</button>
+<button>Un slice que guarda las tres variantes juntas</button>
+<p class="expl" hidden>Un <code>enum</code> es "uno de varios": vale una sola variante a la vez. Un <code>struct</code> es lo contrario: junta varios campos que existen a la vez.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">2. En <code>match modo.as_str() { "immediate" =&gt; …, _ =&gt; … }</code>, ¿cuándo corre la rama <code>_</code>?</p>
+<button>Solo cuando PRESENT no existe en el entorno</button>
+<button>Solo cuando PRESENT tiene un texto vacío</button>
+<button>Con cualquier texto que no sea immediate</button>
+<p class="expl" hidden><code>_</code> atrapa cualquier otro valor: variable ausente (queda <code>""</code>), vacía o con otro texto como <code>"mailbox"</code>. Con un <code>&amp;str</code> el compilador exige esa rama, porque no puede listar todos los textos.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">3. <code>std::env::var("PRESENT")</code> devuelve un <code>Result</code>. ¿Qué puede ser?</p>
+<button>Ok con el texto, o Err con un error</button>
+<button>Some con el texto, o None si falta</button>
+<button>Un texto, o null como pasa en JavaScript</button>
+<p class="expl" hidden><code>Result&lt;T, E&gt;</code> es un enum con <code>Ok(T)</code> y <code>Err(E)</code>. <code>Some</code> y <code>None</code> son de <code>Option</code>; Rust no tiene <code>null</code>. Por eso existe <code>.unwrap_or_default()</code>: da un valor aunque haya <code>Err</code>.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">4. Con <code>Fifo</code>, ¿qué pasa con cada imagen que presentas?</p>
+<button>Sale al instante, y puede haber tearing</button>
+<button>Se descarta siempre, salvo la más nueva</button>
+<button>Espera su turno en la cola, sin tearing</button>
+<p class="expl" hidden>Con <code>Fifo</code> la imagen entra en una cola y sale en cada refresco: no hay tearing, pero <code>get_current_texture()</code> puede bloquearse. "Al instante, con tearing" describe <code>Immediate</code>.</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">5. (Lección 4) <code>self.tecla</code> guarda <code>Some(t0)</code>. Llamas <code>self.tecla.take()</code> dos veces seguidas. ¿Qué devuelve la segunda?</p>
+<button>El mismo Some(t0), porque el valor se conserva</button>
+<button>None, porque la primera llamada ya lo vació</button>
+<button>Un error, porque ya no se puede usar</button>
+<p class="expl" hidden><code>.take()</code> saca el valor y deja <code>None</code> en su lugar. La segunda llamada encuentra <code>None</code> y devuelve <code>None</code>, sin error. Por eso cada tecla se mide una sola vez.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>7. Si algo falla</h2>
+<div class="callout">
+<p><strong>¿No compila?</strong> Lee el error de arriba abajo, como siempre. Estos errores reales salen con este cambio (los reproduje en una copia del proyecto):</p>
+<ul>
+<li>Falta la rama <code>_ =&gt; …</code>. Rust dice <code>error[E0004]: non-exhaustive patterns: `&amp;_` not covered</code> y <code>`&amp;str` cannot be matched exhaustively, so a wildcard `_` is necessary</code>. Solución: añade la rama <code>_</code>.</li>
+<li>Escribiste <code>match modo {</code> sin <code>.as_str()</code>. Rust dice <code>error[E0308]: mismatched types</code>, <code>expected `String`, found `&amp;str`</code>, con <code>help: consider converting the `String` to a `&amp;str` using `.as_str()`</code>.</li>
+<li>Olvidaste <code>.unwrap_or_default()</code>. Rust dice <code>error[E0599]: no method named `as_str` found for enum `std::result::Result&lt;T, E&gt;`</code>: <code>modo</code> sigue siendo el <code>Result</code> entero, no el texto.</li>
+<li>Escribiste <code>PresentMode::Immediate</code> sin <code>wgpu::</code> delante. Rust dice <code>error[E0433]: cannot find type `PresentMode` in this scope</code>.</li>
+</ul>
+<p><strong>Compila pero no cambia nada:</strong> si el programa imprime <code>aviso: Immediate no está soportado, uso Fifo</code>, tu Mac no ofrece ese modo. Si no imprime el aviso y la variable no parece hacer efecto, revisa que escribiste <code>PRESENT=immediate</code> pegado al comando, sin espacios alrededor del <code>=</code>.</p>
+<p>Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Leer lo que cambió un compañero (o Claude) con <code>git status</code> y <code>git diff --stat</code>.</li>
+<li>Explicar qué hace <code>Fifo</code> y qué hace <code>Immediate</code>, y por qué <code>Mailbox</code> no está en tu Mac.</li>
+<li>Reconocer un <code>enum</code> (<code>PresentMode</code>, <code>Option</code>, <code>Result</code>) y usar <code>match</code> con <code>_</code> como respaldo.</li>
+<li>Leer una variable de entorno y medir, con tus propios números, si un modo ayuda.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html#enum">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>. Para repasar: <a href="0001-tu-primer-cambio-en-rust.html">lección 1</a>, <a href="0003-referencias-y-donde-se-va-el-tiempo.html">lección 3</a> o <a href="0004-latencia-de-tecla-con-option.html">lección 4</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-01-defining-an-enum.md">El Lenguaje de Programación Rust (traducción al español), cap. 6.1: Definiendo un Enum</a>.<br>
+Lee el inicio del capítulo (qué es un enum y por qué es mejor que un struct para "uno de varios"), unos 10 minutos. Para <code>match</code> sobre enums, el <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-02-match.md">cap. 6.2</a>; para <code>Result</code>, el <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch09-02-recoverable-errors-with-result.md">cap. 9.2</a>. Son el libro oficial, traducido por RustLangES. Si <a href="https://book.rustlang-es.org">book.rustlang-es.org</a> te da error, estos enlaces abren el texto en GitHub.</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Modos: <a href="https://docs.rs/wgpu/31.0.1/wgpu/enum.PresentMode.html"><code>PresentMode</code>, wgpu 31.0.1</a> y <a href="https://docs.rs/wgpu/31.0.1/wgpu/struct.SurfaceCapabilities.html"><code>SurfaceCapabilities</code></a> (<code>present_modes</code>). Para ir a fondo en wgpu: <a href="https://sotrh.github.io/learn-wgpu/">Learn Wgpu</a>. Versión oficial en inglés: <a href="https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html">Defining an Enum</a>, <a href="https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html">Recoverable Errors with <code>Result</code></a>, <a href="https://doc.rust-lang.org/std/env/fn.var.html"><code>env::var</code></a>.</p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

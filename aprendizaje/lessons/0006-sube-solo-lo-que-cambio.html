@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lección 6: sube solo lo que cambió</title>
+<link rel="stylesheet" href="../assets/curso.css">
+</head>
+<body>
+<article>
+<h1>Sube solo lo que cambió</h1>
+<p><em>Lección 6 · 25 a 30 minutos</em></p>
+
+<p>En la <a href="0005-enums-y-modos-de-presentar.html">lección 5</a> viste que el paso <code>gpu</code> cuesta de 2 a 4 ms. La causa: en cada fotograma subimos <strong>la imagen entera</strong> a la GPU (unos 17 MB en tu pantalla Retina), aunque solo hayas escrito una letra. Hoy subes solo las filas que cambiaron, y mides si el número baja.</p>
+
+<div class="callout">
+<p><strong>Meta de hoy:</strong> que <code>present</code> reciba un rango de filas (<code>Range</code>) y suba solo ese pedazo de la imagen. Mides <code>gpu</code> antes y después.<br>
+<strong>Rust nuevo:</strong> rangos (<code>a..b</code>), cortar una lista con un rango (<code>&amp;buf[a..b]</code>) y el operador <code>?</code> con <code>Option</code>.<br>
+<strong>Por qué importa:</strong> es el mismo hilo de las lecciones 2 a 5: primero medir, luego quitar trabajo que no hace falta. Subir 17 MB para cambiar una letra es trabajo que no hace falta.</p>
+</div>
+
+<h2>1. Mide antes (5 minutos)</h2>
+<p>Antes de tocar nada, anota tu punto de partida. Sin esto, no sabrás si ayudó.</p>
+<ol class="pasos">
+<li><pre><code>cd ~/Desktop/dev/terminal
+cargo run --release</code></pre></li>
+<li>Haz clic en la ventana y escribe unas <strong>30 letras</strong>, despacio.</li>
+<li>Anota un valor típico de <code>gpu</code> (ignora el primer fotograma, que es más lento). Y anota <code>draw</code>.</li>
+</ol>
+<table>
+<thead><tr><th></th><th>Antes (fotograma completo)</th><th>Después (solo filas sucias)</th></tr></thead>
+<tbody>
+<tr><td><code>gpu</code> al escribir</td><td>___ ms</td><td>___ ms</td></tr>
+<tr><td><code>draw</code> al escribir</td><td>___ ms</td><td>___ ms</td></tr>
+<tr><td><code>gpu</code> con <code>seq 1 100000</code></td><td>___ ms</td><td>___ ms</td></tr>
+</tbody>
+</table>
+
+<h2>2. La idea</h2>
+<p>La terminal es una cuadrícula de 80 por 24 celdas. Al escribir una letra, cambia una celda, es decir, <strong>una fila de texto</strong>. Esa fila mide unos 38 píxeles de alto, de unos 1664 en total. Subir 38 filas de píxeles en vez de 1664 es unas 40 veces menos datos.</p>
+<p>Tres pasos, uno por archivo:</p>
+<ul>
+<li><span class="ref">src/grid.rs</span>: la cuadrícula se acuerda cómo estaba la última vez y dice qué filas de texto cambiaron.</li>
+<li><span class="ref">src/main.rs</span>: convierte filas de texto en filas de píxeles.</li>
+<li><span class="ref">src/gpu.rs</span>: <code>present</code> sube solo esas filas de píxeles.</li>
+</ul>
+<p>Para no complicarlo, usamos <strong>un solo rango</strong>: de la primera fila que cambió a la última. Si cambian la fila 2 y la 10, subimos de la 2 a la 10 (con las del medio). Es más de lo mínimo, pero es una sola subida y poco código. Ese tipo de atajo está bien mientras lo midas.</p>
+
+<h2>3. Un concepto: <code>Range</code></h2>
+<span class="cita">Libro: <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch04-03-slices.md">El tipo Slice (cap. 4.3)</a>. Docs: <a href="https://doc.rust-lang.org/std/ops/struct.Range.html"><code>Range</code></a>.</span>
+<p>En Rust, <code>2..5</code> es un valor: un <strong>rango</strong> que va de 2 hasta 5, <em>sin incluir el 5</em>. Tiene los campos <code>start</code> (2) y <code>end</code> (5), y los métodos <code>len()</code> (3) e <code>is_empty()</code>. Un rango también sirve para <strong>cortar</strong> una lista y obtener un <a href="../reference/glosario.html#slice">slice</a>, sin copiar nada:</p>
+<div class="lado">
+<figure><figcaption>JavaScript</figcaption>
+<pre><code>const filas = [10, 20, 30, 40, 50];
+filas.slice(1, 4);   // [20, 30, 40]
+// slice COPIA los datos</code></pre></figure>
+<figure><figcaption>Rust</figcaption>
+<pre><code>let filas = vec![10, 20, 30, 40, 50];
+let parte = &amp;filas[1..4]; // [20, 30, 40]
+// el &amp; = préstamo: no copia nada</code></pre></figure>
+</div>
+<p>Dos detalles que usarás hoy:</p>
+<ul>
+<li><code>0..0</code> es un rango <strong>vacío</strong> (<code>is_empty()</code> es <code>true</code>). Lo usaremos para decir "no hay nada que subir".</li>
+<li>Si el rango se pasa del final de la lista, el programa se detiene con un <em>panic</em> ("range end index out of range"). Por eso en <code>gpu.rs</code> recortamos el final con <code>.min(...)</code>.</li>
+</ul>
+<p>Y un segundo concepto pequeño, el operador <code>?</code> aplicado a un <a href="../reference/glosario.html#option"><code>Option</code></a>. Ya conoces <code>let Some(r) = &amp;self.ready else { return }</code>. Esto es lo mismo, más corto:</p>
+<div class="lado">
+<figure><figcaption>Largo</figcaption>
+<pre><code>let Some(x) = it.next() else {
+    return None;
+};</code></pre></figure>
+<figure><figcaption>Corto con <code>?</code></figcaption>
+<pre><code>let x = it.next()?;
+// si es None, la función
+// termina y devuelve None</code></pre></figure>
+</div>
+
+<h2>4. El cambio, paso a paso</h2>
+<p>Escribe tú el código. Haz una parte a la vez y corre <code>cargo build --release</code> al final de todo (el compilador va a quejarse a la mitad, es normal: cambias <code>present</code> en un archivo y su llamada en otro).</p>
+
+<h3>Parte A: <span class="ref">src/grid.rs</span>, la cuadrícula se acuerda</h3>
+<p><strong>A1.</strong> Para comparar celdas, <code>Cell</code> debe poder compararse con <code>==</code>. Cambia el <code>#[derive(...)]</code> de <code>Cell</code> (arriba del archivo):</p>
+<pre><code>#[derive(Clone, Copy, PartialEq)]
+pub struct Cell {</code></pre>
+<p><strong>A2.</strong> En el <code>struct Grid</code>, agrega dos campos al final (después de <code>bg: u32,</code>):</p>
+<pre><code>    prev: Vec&lt;Cell&gt;,          // las celdas de la última vez que dibujamos
+    prev_cur: (usize, usize), // y dónde estaba el cursor</code></pre>
+<p><strong>A3.</strong> En <code>Grid::new</code>, el <code>Grid { ... }</code> necesita esos dos campos. Déjalo así:</p>
+<pre><code>Grid { cols, rows, cells: vec![BLANK; cols * rows], cx: 0, cy: 0, fg: FG, bg: BG, prev: vec![BLANK; cols * rows], prev_cur: (0, 0) }</code></pre>
+<p><strong>A4.</strong> Justo debajo de <code>Grid::new</code> (dentro del mismo <code>impl Grid</code>), agrega la función:</p>
+<pre><code>    // Filas (de texto) que cambiaron desde la última llamada. None = nada cambió.
+    pub fn filas_sucias(&amp;mut self) -&gt; Option&lt;std::ops::Range&lt;usize&gt;&gt; {
+        let cursor_movio = (self.cx, self.cy) != self.prev_cur;
+        let mut sucias = (0..self.rows).filter(|&amp;y| {
+            let r = y * self.cols..(y + 1) * self.cols;
+            self.cells[r.clone()] != self.prev[r] || (cursor_movio &amp;&amp; (y == self.cy || y == self.prev_cur.1))
+        });
+        let primera = sucias.next()?;
+        let ultima = sucias.last().unwrap_or(primera);
+        self.prev.copy_from_slice(&amp;self.cells);
+        self.prev_cur = (self.cx, self.cy);
+        Some(primera..ultima + 1)
+    }</code></pre>
+<p>Léela por partes:</p>
+<ul>
+<li><code>(0..self.rows).filter(...)</code> recorre los números de fila 0, 1, 2... y se queda con las filas "sucias". Es como <code>[...Array(rows).keys()].filter(...)</code> en JS.</li>
+<li><code>self.cells[r.clone()] != self.prev[r]</code> corta la fila con un rango y compara las dos filas celda por celda (por eso el <code>PartialEq</code> del paso A1). <code>r.clone()</code> hace una copia del rango porque lo usamos dos veces.</li>
+<li>El cursor se dibuja con colores invertidos. Si se movió, su fila vieja y su fila nueva también cambiaron, aunque el texto sea igual.</li>
+<li><code>sucias.next()?</code>: la primera fila sucia. Si no hay ninguna, la función devuelve <code>None</code> ahí mismo (nada cambió).</li>
+<li><code>sucias.last()</code> da la última fila sucia. <code>.unwrap_or(primera)</code>: si solo había una, la última es la primera.</li>
+<li>Al final guardamos el estado actual como "el anterior", y devolvemos el rango. <code>ultima + 1</code> porque el final de un rango no se incluye.</li>
+</ul>
+
+<h3>Parte B: <span class="ref">src/main.rs</span>, de filas de texto a filas de píxeles</h3>
+<p>En <code>window_event</code>, rama <code>RedrawRequested</code>, hoy están estas dos líneas:</p>
+<pre><code>let Some((acquire, gpu)) = r.gpu.present() else { return };
+eprintln!("draw {:?} | acquire {:?} | gpu {:?}", draw, acquire, gpu);</code></pre>
+<p>Reemplázalas por:</p>
+<pre><code>// filas de texto sucias -&gt; filas de píxeles (cada fila de texto mide `ch` píxeles)
+let filas = self.grid.filas_sucias().map(|f| f.start * r.font.ch..f.end * r.font.ch).unwrap_or(0..0);
+let n = filas.len();
+let Some((acquire, gpu)) = r.gpu.present(filas) else { return };
+eprintln!("draw {:?} | acquire {:?} | gpu {:?} | filas px {}", draw, acquire, gpu, n);</code></pre>
+<ul>
+<li><code>.map(|f| ...)</code> sobre un <code>Option</code>: si hay <code>Some(rango)</code>, lo transforma; si es <code>None</code>, se queda en <code>None</code>. Aquí multiplica por <code>ch</code> (el alto de una celda en píxeles) para pasar de filas de texto a filas de píxeles.</li>
+<li><code>.unwrap_or(0..0)</code>: si no cambió nada, un rango vacío.</li>
+<li><code>filas.len()</code> cuenta cuántas filas de píxeles vamos a subir; lo imprimimos para que lo veas.</li>
+</ul>
+
+<h3>Parte C: <span class="ref">src/gpu.rs</span>, subir solo ese pedazo</h3>
+<p><strong>C1.</strong> En <code>struct Gpu</code>, agrega un campo al final, después de <code>pub buf</code>:</p>
+<pre><code>    completo: bool, // true = la próxima vez subimos todo (textura nueva o frame perdido)</code></pre>
+<p>En <code>Gpu::new</code>, al final, el <code>Gpu { ... }</code> queda así (la textura nueva está vacía: la primera vez hay que subir todo):</p>
+<pre><code>Gpu { surface, device, queue, config, pipeline, texture, bind, buf, completo: true }</code></pre>
+<p><strong>C2.</strong> En <code>resize</code>, después de la línea <code>self.buf = vec![0; (w * h) as usize];</code>, agrega:</p>
+<pre><code>        self.completo = true; // textura nueva: hay que llenarla entera</code></pre>
+<p><strong>C3.</strong> Cambia la firma de <code>present</code> para que reciba el rango:</p>
+<pre><code>pub fn present(&amp;mut self, filas: std::ops::Range&lt;usize&gt;) -&gt; Option&lt;(std::time::Duration, std::time::Duration)&gt; {</code></pre>
+<p><strong>C4.</strong> En el <code>_ =&gt; { ... }</code> del <code>match</code> de <code>get_current_texture</code>, antes de <code>return None;</code>, agrega:</p>
+<pre><code>                self.completo = true; // este frame no se subió: el próximo sube todo</code></pre>
+<p>Es una red de seguridad: si saltamos un fotograma, <code>grid</code> ya "gastó" sus filas sucias y no las repetiría. Con este <code>true</code>, el próximo fotograma sube todo.</p>
+<p><strong>C5.</strong> Reemplaza el bloque <code>self.queue.write_texture( ... );</code> entero por:</p>
+<pre><code>        let filas = if self.completo { 0..h as usize } else { filas.start..filas.end.min(h as usize) };
+        self.completo = false;
+        if !filas.is_empty() {
+            let mut destino = self.texture.as_image_copy();
+            destino.origin.y = filas.start as u32; // empezamos a escribir en esa fila de la textura
+            self.queue.write_texture(
+                destino,
+                bytemuck::cast_slice(&amp;self.buf[filas.start * w as usize..filas.end * w as usize]),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: filas.len() as u32, depth_or_array_layers: 1 },
+            );
+        }</code></pre>
+<ul>
+<li>Primera línea: si <code>completo</code>, subimos de la fila 0 a la <code>h</code>; si no, el rango que llegó, recortado a <code>h</code> para no pasarnos. (Cada <code>as usize</code> o <code>as u32</code> convierte entre tipos de número: Rust no lo hace solo.)</li>
+<li><code>destino.origin.y</code> le dice a la GPU en qué fila de la <a href="../reference/glosario.html#textura">textura</a> empieza lo que mandamos. Antes empezaba siempre en 0.</li>
+<li><code>&amp;self.buf[a * w..b * w]</code> corta el <code>Vec</code> de píxeles: cada fila tiene <code>w</code> píxeles, así que las filas <code>a..b</code> son los píxeles <code>a * w..b * w</code>. Sin copiar.</li>
+<li><code>height: filas.len()</code>: el alto de lo que subimos ya no es <code>h</code>, es el número de filas del rango.</li>
+<li>Si el rango está vacío, no subimos nada. La pasada de dibujo de abajo sigue corriendo siempre: la imagen de la ventana hay que volver a mostrarla en cada fotograma.</li>
+</ul>
+
+<h3>Compila</h3>
+<pre><code>cargo build --release</code></pre>
+<p>Debe compilar sin avisos. Lo probé en una copia del proyecto: compila y los tests pasan. Pero compilar no prueba que se vea bien: eso lo miras tú en la ventana.</p>
+
+<h3>Opcional: un test</h3>
+<p>Para fijar que <code>filas_sucias</code> hace lo que dice, pega esto al final de <code>mod tests</code> en <span class="ref">grid.rs</span> (antes de la última <code>}</code>) y corre <code>cargo test</code>:</p>
+<pre><code>    #[test]
+    fn filas_sucias() {
+        let mut g = Grid::new(10, 5);
+        assert_eq!(g.filas_sucias(), None);
+        feed(&amp;mut g, "\x1b[2;1Ha\x1b[4;1Hb"); // cambian filas 1 y 3; el cursor sale de la 0 y llega a la 3
+        assert_eq!(g.filas_sucias(), Some(0..4));
+        assert_eq!(g.filas_sucias(), None); // ya la contamos
+        feed(&amp;mut g, "\x1b[3;1H"); // solo mueve el cursor: fila 3 -&gt; fila 2
+        assert_eq!(g.filas_sucias(), Some(2..4));
+    }</code></pre>
+<p>Antes de correrlo, adivina: ¿por qué el primer resultado es <code>0..4</code> y no <code>1..4</code>? (Pista: el cursor.)</p>
+
+<h2>5. Mide después</h2>
+<ol class="pasos">
+<li><code>cargo run --release</code>, clic en la ventana.</li>
+<li>Escribe unas 30 letras, despacio. Mira <code>filas px</code>: debería ser pequeño (una o dos filas de texto, unos 40 a 80 px) y <code>gpu</code> más bajo que antes.</li>
+<li>Escribe <code>seq 1 100000</code> y Enter. Mientras corre, todas las filas cambian: <code>filas px</code> sube a todo el alto y <code>gpu</code> vuelve a lo de antes.</li>
+<li>Rellena la columna "Después" de la tabla.</li>
+</ol>
+
+<h3>Cómo leer tus resultados</h3>
+<ul>
+<li><strong><code>gpu</code> bajó al escribir.</strong> Es lo esperado: subimos menos datos. No te prometo cuánto: parte de <code>gpu</code> es el dibujo y <code>present</code>, que no cambian.</li>
+<li><strong><code>gpu</code> casi no cambió.</strong> También es un dato. Dice que el costo estaba en otra parte (dibujo, espera de <code>present</code>), no en la copia. Anótalo y díselo a Claude.</li>
+<li><strong><code>draw</code> sigue igual (unos 2 ms).</strong> Es normal: <code>draw</code> todavía repinta toda la imagen en la CPU. Ese es el siguiente costo.</li>
+<li><strong>Con <code>seq</code> no mejora.</strong> Es correcto: cuando todo cambia, no hay nada que ahorrar. La optimización ayuda en el caso común (escribir), no en el peor.</li>
+</ul>
+
+<h3>Comprueba que se ve bien</h3>
+<p>Es lo más importante: una optimización que se ve mal no sirve. Revisa esto y avisa si algo falla:</p>
+<ul>
+<li>Escribe y borra letras: no deben quedar restos de letras viejas.</li>
+<li>El cursor se mueve limpio, sin dejar un bloque pegado donde estuvo.</li>
+<li>Con <code>ls</code> o <code>seq 1 50</code>, el texto sube sin cortes ni filas repetidas.</li>
+<li>Cambia el tamaño de la ventana: la imagen se rehace completa.</li>
+<li>El fondo sigue azul marino.</li>
+</ul>
+
+<h2>6. Comprueba lo que recuerdas</h2>
+<p>Cinco preguntas, de memoria.</p>
+
+<div class="quiz" data-answer="2">
+<p class="q">1. ¿Qué es <code>3..7</code> en Rust y cuánto vale su <code>len()</code>?</p>
+<button>Un rango que incluye el 7, y su len() es 5</button>
+<button>Un rango que no incluye el 7, y su len() es 4</button>
+<button>Una lista con los números 3 y 7, y su len() es 2</button>
+<p class="expl" hidden>El final del rango no se incluye: <code>3..7</code> son 3, 4, 5 y 6, así que <code>len()</code> es 4. No es una lista: es un valor con <code>start</code> y <code>end</code>.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">2. ¿Qué hace <code>&amp;self.buf[a * w..b * w]</code>?</p>
+<button>Copia esas filas a un Vec nuevo</button>
+<button>Borra esas filas del Vec</button>
+<button>Presta esas filas como un slice, sin copiarlas</button>
+<p class="expl" hidden>Cortar con un rango y poner <code>&amp;</code> da un slice: una referencia a esa parte del <code>Vec</code>. No copia ni borra nada. En JS, <code>slice</code> sí copia; en Rust no.</p>
+</div>
+
+<div class="quiz" data-answer="1">
+<p class="q">3. En <code>filas_sucias</code>, <code>sucias.next()?</code> con <code>?</code>. ¿Qué pasa si no hay ninguna fila sucia?</p>
+<button>La función termina ahí y devuelve None</button>
+<button>El programa se detiene con un error</button>
+<button>Sigue y primera vale 0</button>
+<p class="expl" hidden>Con un <code>Option</code>, <code>?</code> significa "si es <code>None</code>, devuelve <code>None</code> desde esta función". Es el <code>let Some(x) = ... else { return None }</code> en corto. Por eso la función devuelve <code>Option</code>.</p>
+</div>
+
+<div class="quiz" data-answer="2">
+<p class="q">4. Escribes una letra en la fila 5. ¿Qué sube <code>present</code> a la GPU?</p>
+<button>Toda la imagen, igual que antes</button>
+<button>Solo las filas de píxeles de esa fila de texto</button>
+<button>Solo los píxeles de esa letra</button>
+<p class="expl" hidden>La cuadrícula dice "cambió la fila 5". <code>main.rs</code> la convierte a filas de píxeles y <code>present</code> sube solo ese rango. Subir solo los píxeles de la letra sería más fino, pero no es lo que hicimos hoy.</p>
+</div>
+
+<div class="quiz" data-answer="3">
+<p class="q">5. Corres <code>seq 1 100000</code> y <code>gpu</code> no baja. ¿Por qué?</p>
+<button>Hay un error en filas_sucias</button>
+<button>La GPU ignora el rango cuando hay mucho texto</button>
+<button>Todas las filas cambian en cada fotograma, no hay nada que ahorrar</button>
+<p class="expl" hidden>Con texto corriendo, cambian todas las filas, así que el rango cubre toda la imagen y se sube lo mismo que antes. La optimización ayuda al escribir; en el peor caso no empeora ni mejora.</p>
+</div>
+<div class="quiz-score"></div>
+
+<h2>7. Si algo falla</h2>
+<div class="callout">
+<p><strong>¿No compila?</strong> Lee el error de arriba abajo. Los más probables:</p>
+<ul>
+<li><code>error[E0061]: this function takes 1 argument but 0 arguments were supplied</code> en <code>main.rs</code>: te falta pasar <code>filas</code> a <code>present(filas)</code>.</li>
+<li><code>error[E0063]: missing field ... in initializer of Grid</code> (o <code>Gpu</code>): agregaste el campo en el <code>struct</code> pero no en <code>Grid::new</code> / <code>Gpu::new</code>.</li>
+<li><code>error[E0369]: binary operation != cannot be applied to type Cell</code>: falta el <code>PartialEq</code> en el <code>derive</code> de <code>Cell</code> (paso A1).</li>
+<li><code>error[E0308]: mismatched types ... expected usize, found u32</code> (o al revés): falta un <code>as usize</code> o <code>as u32</code>. Revisa las líneas del paso C5.</li>
+</ul>
+<p><strong>Compila pero se ve mal</strong> (letras viejas, cursor pegado, filas que no se actualizan): anota qué hacías y pégalo a Claude. Es un dato, y se puede arreglar. Mientras tanto, para comparar, pon <code>self.completo</code> siempre en <code>true</code> al inicio de <code>present</code> y debería verse como antes.</p>
+<p><strong>El programa se detiene con "range end index ... out of range":</strong> el rango se pasó del tamaño del <code>Vec</code>. Revisa el <code>.min(h as usize)</code> del paso C5.</p>
+<p>Si no lo ves, pega el error completo a Claude.</p>
+</div>
+
+<h2>Lo que ya sabes hacer</h2>
+<ul>
+<li>Usar rangos (<code>a..b</code>) y cortar una lista con ellos sin copiar.</li>
+<li>Usar <code>?</code>, <code>.map</code> y <code>.unwrap_or</code> con <code>Option</code>.</li>
+<li>Subir a la GPU solo una parte de una textura, y saber por qué el peor caso (todo cambia) no mejora.</li>
+<li>Medir antes y después, y leer el resultado aunque no sea el que esperabas.</li>
+</ul>
+<p>Guarda a mano: <a href="../reference/rust-basico.html">la hoja de Rust básico</a> y <a href="../reference/glosario.html">el glosario</a>. Para repasar: <a href="0003-referencias-y-donde-se-va-el-tiempo.html">lección 3</a> (referencias y slices) o <a href="0005-enums-y-modos-de-presentar.html">lección 5</a>.</p>
+
+<div class="fuente">
+<p><strong>Fuente principal</strong><br>
+<a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch04-03-slices.md">El Lenguaje de Programación Rust (traducción al español), cap. 4.3: El tipo Slice</a>.<br>
+Lee la parte de "slices de strings" y la de "otros slices" (unos 10 minutos); el rango <code>a..b</code> es el mismo. Para <code>?</code>, el <a href="https://github.com/RustLangES/rust-book-es/blob/main/src/ch09-02-recoverable-errors-with-result.md">cap. 9.2</a> (habla de <code>Result</code>, pero con <code>Option</code> funciona igual).</p>
+</div>
+
+<p class="callout"><strong>¿Dudas? Pregúntale a Claude en tu sesión, es tu profesor.</strong></p>
+
+<p class="nota">Escritura parcial de texturas: <a href="https://docs.rs/wgpu/31.0.1/wgpu/struct.Queue.html#method.write_texture"><code>Queue::write_texture</code>, wgpu 31.0.1</a>. Para ir a fondo: <a href="https://sotrh.github.io/learn-wgpu/">Learn Wgpu</a>. Versión oficial en inglés: <a href="https://doc.rust-lang.org/book/ch04-03-slices.html">The Slice Type</a>, <a href="https://doc.rust-lang.org/std/ops/struct.Range.html"><code>Range</code></a>.</p>
+</article>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

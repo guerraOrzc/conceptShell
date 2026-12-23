@@ -64,9 +64,17 @@
 ### GPU (etapas posteriores)
 
 - [Libro: "Learn Wgpu" por sotrh](https://sotrh.github.io/learn-wgpu/)
-  Tutorial paso a paso de wgpu en Rust. Use for: pasar del render en CPU a la GPU.
+  Tutorial paso a paso de wgpu en Rust. Use for: pasar del render en CPU a la GPU. Verificado: abre (HTTP 200).
 - [Docs: wgpu (docs.rs)](https://docs.rs/wgpu/latest/wgpu/) y [sitio oficial](https://wgpu.rs/)
   Referencia de la API. Use for: detalles de pipelines, buffers y texturas cuando el tutorial no baste.
+- [Docs: `PresentMode` en wgpu 31.0.1 (la versión de tu Cargo.lock)](https://docs.rs/wgpu/31.0.1/wgpu/enum.PresentMode.html) y [`SurfaceCapabilities`](https://docs.rs/wgpu/31.0.1/wgpu/struct.SurfaceCapabilities.html)
+  Define `Fifo` (cola, sin tearing, `get_current_texture()` se bloquea hasta que haya hueco; por defecto), `Immediate` (sin cola, puede haber tearing), `Mailbox` (cola de un frame; solo DX12/Win10, NVidia en Vulkan, Wayland) y los modos `Auto*`. Verificado: la página abre (HTTP 200) y esos textos están en ella. Use for: la lección 5.
+- [Libro: "Match" (cap. 6.2) y "Result" (cap. 9.2), traducción RustLangES](https://github.com/RustLangES/rust-book-es/blob/main/src/ch06-02-match.md) y [9.2](https://github.com/RustLangES/rust-book-es/blob/main/src/ch09-02-recoverable-errors-with-result.md); oficiales en inglés: [6.1](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html), [9.2](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html)
+  Enums (6.1: "un valor es uno de un conjunto de posibles valores"), `match` sobre enums y `Result<T, E>` con `Ok`/`Err`. Verificado: los seis enlaces abren (HTTP 200). Use for: la lección 5.
+- [Docs: `std::env::var`](https://doc.rust-lang.org/std/env/fn.var.html), [`Result::unwrap_or_default`](https://doc.rust-lang.org/std/result/enum.Result.html#method.unwrap_or_default), [`String::as_str`](https://doc.rust-lang.org/std/string/struct.String.html#method.as_str)
+  `env::var` devuelve `Err(NotPresent)` si la variable no existe; `unwrap_or_default` da el valor o el por defecto. Verificado: HTTP 200. Use for: la lección 5.
+- [Docs: `git status`](https://git-scm.com/docs/git-status) y [`git diff`](https://git-scm.com/docs/git-diff)
+  Leer qué cambió (`--stat` resume por archivo). Verificado: HTTP 200. Use for: la lección 5, leer lo que cambió Claude.
 
 ### Funciones tipo Warp
 

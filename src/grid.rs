@@ -8,7 +8,7 @@ const COLORS: [u32; 16] = [
     0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Cell {
     pub ch: char,
     pub fg: u32,
@@ -24,11 +24,27 @@ pub struct Grid {
     pub cy: usize,
     fg: u32,
     bg: u32,
+    prev: Vec<Cell>,          // las celdas de la última vez que dibujamos
+    prev_cur: (usize, usize), // y dónde estaba el cursor
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
-        Grid { cols, rows, cells: vec![BLANK; cols * rows], cx: 0, cy: 0, fg: FG, bg: BG }
+        Grid { cols, rows, cells: vec![BLANK; cols * rows], cx: 0, cy: 0, fg: FG, bg: BG,  prev: vec![BLANK; cols * rows], prev_cur: (0, 0) }
+    }
+    
+    // Filas (de texto) que cambiaron desde la última llamada. None = nada cambió.
+    pub fn filas_sucias(&mut self) -> Option<std::ops::Range<usize>> {
+        let cursor_movio = (self.cx, self.cy) != self.prev_cur;
+        let mut sucias = (0..self.rows).filter(|&y| {
+            let r = y * self.cols..(y + 1) * self.cols;
+            self.cells[r.clone()] != self.prev[r] || (cursor_movio && (y == self.cy || y == self.prev_cur.1))
+        });
+        let primera = sucias.next()?;
+        let ultima = sucias.last().unwrap_or(primera);
+        self.prev.copy_from_slice(&self.cells);
+        self.prev_cur = (self.cx, self.cy);
+        Some(primera..ultima + 1)
     }
 
     // Cambia el tamaño conservando lo que quepa de arriba a la izquierda.
