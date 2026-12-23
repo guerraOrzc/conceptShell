@@ -5,7 +5,7 @@ use winit::event_loop::EventLoopProxy;
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    _child: Box<dyn Child + Send + Sync>, // lo guardamos para que el shell siga vivo
+    _child: Box<dyn Child + Send + Sync>, // guardamos el handle: no se suelta ni queda zombi mientras vive el Pty
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -17,7 +17,18 @@ impl Pty {
     pub fn spawn(cols: u16, rows: u16, proxy: EventLoopProxy<Vec<u8>>) -> Pty {
         let pair = native_pty_system().openpty(size(cols, rows)).expect("no se pudo abrir el pty");
         let mut cmd = CommandBuilder::new(std::env::var("SHELL").unwrap_or("/bin/zsh".into()));
+        cmd.arg("-l"); // shell de login
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "terminal");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        // Desde Finder el cwd es "/": arrancamos en $HOME.
+        if let Some(h) = std::env::var_os("HOME") {
+            cmd.cwd(h);
+        }
         let child = pair.slave.spawn_command(cmd).expect("no se pudo lanzar el shell");
         let mut reader = pair.master.try_clone_reader().unwrap();
         let writer = pair.master.take_writer().unwrap();

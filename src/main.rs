@@ -49,7 +49,9 @@ impl ApplicationHandler<Vec<u8>> for App {
         let window = Arc::new(el.create_window(attrs).unwrap());
         let gpu = gpu::Gpu::new(window.clone());
         let font = render::Font::new(16.0 * window.scale_factor() as f32);
-        let pty = pty::Pty::spawn(80, 24, self.proxy.clone());
+        let sz = window.inner_size();
+        let (c, f) = ((sz.width as usize / font.cw).max(1) as u16, (sz.height as usize / font.ch).max(1) as u16);
+        let pty = pty::Pty::spawn(c, f, self.proxy.clone());
         self.ready = Some(Ready { window, gpu, font, pty });
         self.fit();
     }
@@ -60,6 +62,13 @@ impl ApplicationHandler<Vec<u8>> for App {
             return el.exit();
         }
         self.parser.advance(&mut self.grid, &bytes);
+        // respuestas a DA/DSR/CPR: van de vuelta al shell
+        if !self.grid.replies.is_empty() {
+            if let Some(r) = &mut self.ready {
+                r.pty.write(&self.grid.replies);
+            }
+            self.grid.replies.clear();
+        }
         if let Some(r) = &self.ready {
             r.window.request_redraw();
         }
@@ -76,7 +85,7 @@ impl ApplicationHandler<Vec<u8>> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let (Some(bytes), Some(r)) = (input::key_bytes(&event, self.mods), &mut self.ready) {
+                if let (Some(bytes), Some(r)) = (input::key_bytes(&event, self.mods, self.grid.app_cursor), &mut self.ready) {
                     self.tecla = Some(Instant::now());
                     r.pty.write(&bytes);
                 }
@@ -93,9 +102,10 @@ impl ApplicationHandler<Vec<u8>> for App {
                 let filas = self.grid.filas_sucias().map(|f| f.start * r.font.ch..f.end * r.font.ch).unwrap_or(0..0);
                 let n = filas.len();
                 let Some((acquire, gpu)) = r.gpu.present(filas) else { return };
-                eprintln!("draw {:?} | acquire {:?} | gpu {:?} | filas px {}", draw, acquire, gpu, n);
+                let timing = std::env::var_os("TERM_TIMING").is_some();
+                if timing { eprintln!("draw {:?} | acquire {:?} | gpu {:?} | filas px {}", draw, acquire, gpu, n) };
 
-                if let Some(t0) = self.tecla.take(){
+                if let (Some(t0), true) = (self.tecla.take(), timing) {
                     eprintln!("latencia tecla {:?}", t0.elapsed());
                 }
             }

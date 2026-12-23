@@ -1,26 +1,154 @@
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 // Convierte una tecla de winit en los bytes que espera el shell.
-pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState) -> Option<Vec<u8>> {
-    if ev.state != ElementState::Pressed || mods.super_key() {
+pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
+    if ev.state != ElementState::Pressed {
         return None;
     }
-    let seq: &[u8] = match &ev.logical_key {
-        Key::Named(NamedKey::Enter) => b"\r",
-        Key::Named(NamedKey::Backspace) => &[0x7f],
-        Key::Named(NamedKey::Tab) => b"\t",
-        Key::Named(NamedKey::Escape) => &[0x1b],
-        Key::Named(NamedKey::ArrowUp) => b"\x1b[A",
-        Key::Named(NamedKey::ArrowDown) => b"\x1b[B",
-        Key::Named(NamedKey::ArrowRight) => b"\x1b[C",
-        Key::Named(NamedKey::ArrowLeft) => b"\x1b[D",
-        // Ctrl+letra = código de control (Ctrl+C = 3)
-        Key::Character(s) if mods.control_key() => {
-            let c = s.chars().next()?.to_ascii_lowercase();
-            return c.is_ascii_lowercase().then(|| vec![c as u8 - b'a' + 1]);
-        }
-        _ => return ev.text.as_ref().map(|t| t.as_bytes().to_vec()),
+    // La tecla "base" (sin Option/Ctrl aplicados) sirve para Option-como-Meta.
+    let base = match ev.key_without_modifiers() {
+        Key::Character(s) => s.chars().next(),
+        _ => None,
     };
-    Some(seq.to_vec())
+    map_key(&ev.logical_key, ev.text.as_deref(), base, mods, app_cursor)
+}
+
+// Parámetro de modificadores de xterm: 1 + (shift 1 | alt 2 | ctrl 4).
+fn mod_param(mods: ModifiersState) -> u8 {
+    1 + mods.shift_key() as u8 + 2 * mods.alt_key() as u8 + 4 * mods.control_key() as u8
+}
+
+// Núcleo puro (testeable): no necesita un KeyEvent real.
+fn map_key(key: &Key, text: Option<&str>, base: Option<char>, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
+    if mods.super_key() {
+        return None; // Cmd lo manejará otro sprint
+    }
+    let m = mod_param(mods);
+    // Tecla con letra final: ESC [ 1 ; m X (o ESC O X sin modificadores si app_cursor)
+    let cursor = |c: char| -> Vec<u8> {
+        match (m, app_cursor) {
+            (1, true) => format!("\x1bO{c}"),
+            (1, false) => format!("\x1b[{c}"),
+            _ => format!("\x1b[1;{m}{c}"),
+        }
+        .into_bytes()
+    };
+    // Tecla tipo ESC [ n ~ (con ; m si hay modificadores)
+    let tilde = |n: u8| -> Vec<u8> {
+        if m == 1 { format!("\x1b[{n}~") } else { format!("\x1b[{n};{m}~") }.into_bytes()
+    };
+    // F1-F4: ESC O P..S, con modificadores ESC [ 1 ; m P..S
+    let fkey = |c: char| -> Vec<u8> {
+        if m == 1 { format!("\x1bO{c}") } else { format!("\x1b[1;{m}{c}") }.into_bytes()
+    };
+    let seq = match key {
+        Key::Named(n) => match n {
+            NamedKey::Enter => b"\r".to_vec(),
+            NamedKey::Backspace if mods.alt_key() => vec![0x1b, 0x7f],
+            NamedKey::Backspace => vec![0x7f],
+            NamedKey::Tab if mods.shift_key() => b"\x1b[Z".to_vec(),
+            NamedKey::Tab => b"\t".to_vec(),
+            NamedKey::Escape => vec![0x1b],
+            NamedKey::ArrowUp => cursor('A'),
+            NamedKey::ArrowDown => cursor('B'),
+            NamedKey::ArrowRight => cursor('C'),
+            NamedKey::ArrowLeft => cursor('D'),
+            NamedKey::Home => cursor('H'),
+            NamedKey::End => cursor('F'),
+            NamedKey::PageUp => tilde(5),
+            NamedKey::PageDown => tilde(6),
+            NamedKey::Delete => tilde(3),
+            NamedKey::Insert => tilde(2),
+            NamedKey::F1 => fkey('P'),
+            NamedKey::F2 => fkey('Q'),
+            NamedKey::F3 => fkey('R'),
+            NamedKey::F4 => fkey('S'),
+            NamedKey::F5 => tilde(15),
+            NamedKey::F6 => tilde(17),
+            NamedKey::F7 => tilde(18),
+            NamedKey::F8 => tilde(19),
+            NamedKey::F9 => tilde(20),
+            NamedKey::F10 => tilde(21),
+            NamedKey::F11 => tilde(23),
+            NamedKey::F12 => tilde(24),
+            NamedKey::Space if mods.control_key() => vec![0],
+            NamedKey::Space if mods.alt_key() => vec![0x1b, b' '],
+            _ => return text.map(|t| t.as_bytes().to_vec()),
+        },
+        Key::Character(s) if mods.control_key() || mods.alt_key() => {
+            // Con Option el carácter ya viene transformado: usamos el base.
+            let c = base.or_else(|| s.chars().next())?;
+            let c = if mods.shift_key() { c.to_ascii_uppercase() } else { c };
+            let mut out = Vec::new();
+            if mods.alt_key() {
+                out.push(0x1b);
+            }
+            if mods.control_key() {
+                out.push(ctrl_code(c)?);
+            } else {
+                let mut b = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+            }
+            out
+        }
+        _ => return text.map(|t| t.as_bytes().to_vec()),
+    };
+    Some(seq)
+}
+
+// Ctrl+letra = 1..26; símbolos = 0x00, 0x1b..0x1f.
+fn ctrl_code(c: char) -> Option<u8> {
+    Some(match c.to_ascii_lowercase() {
+        l @ 'a'..='z' => l as u8 - b'a' + 1,
+        '@' | '2' | ' ' => 0x00,
+        '[' => 0x1b,
+        '\\' => 0x1c,
+        ']' => 0x1d,
+        '^' | '6' => 0x1e,
+        '_' | '-' | '/' => 0x1f,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(s: &str) -> Key {
+        Key::Character(s.into())
+    }
+    fn k(key: Key, mods: ModifiersState, app: bool) -> Option<Vec<u8>> {
+        map_key(&key, None, None, mods, app)
+    }
+    const N: ModifiersState = ModifiersState::empty();
+
+    #[test]
+    fn flechas_app_cursor() {
+        assert_eq!(k(Key::Named(NamedKey::ArrowUp), N, true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::ArrowUp), N, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::Home), N, true), Some(b"\x1bOH".to_vec()));
+    }
+    #[test]
+    fn ctrl_derecha() {
+        assert_eq!(k(Key::Named(NamedKey::ArrowRight), ModifiersState::CONTROL, true), Some(b"\x1b[1;5C".to_vec()));
+    }
+    #[test]
+    fn shift_tab_f5_pgup() {
+        assert_eq!(k(Key::Named(NamedKey::Tab), ModifiersState::SHIFT, false), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::F5), N, false), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::PageUp), N, false), Some(b"\x1b[5~".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::Delete), ModifiersState::SHIFT, false), Some(b"\x1b[3;2~".to_vec()));
+    }
+    #[test]
+    fn ctrl_corchete() {
+        assert_eq!(k(ch("]"), ModifiersState::CONTROL, false), Some(vec![0x1d]));
+    }
+    #[test]
+    fn alt_b_con_base() {
+        // macOS manda "∫" en logical_key; la base es 'b'
+        let r = map_key(&ch("∫"), Some("∫"), Some('b'), ModifiersState::ALT, false);
+        assert_eq!(r, Some(vec![0x1b, b'b']));
+    }
 }

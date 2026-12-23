@@ -1,4 +1,4 @@
-use crate::grid::Grid;
+use crate::grid::{Grid, BOLD, COLORS, DIM, INVERSE, UNDERLINE};
 use fontdue::{Font as Fd, FontSettings, Metrics};
 use std::collections::HashMap;
 
@@ -27,7 +27,17 @@ impl Font {
             for x in 0..grid.cols {
                 let cell = grid.cells[y * grid.cols + x];
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
-                if (x, y) == (grid.cx, grid.cy) {
+                // negrita = variante brillante de los colores 0-7
+                if let (true, Some(i)) = (cell.attrs & BOLD != 0, COLORS[..8].iter().position(|&c| c == fg)) {
+                    fg = COLORS[i + 8];
+                }
+                if cell.attrs & DIM != 0 {
+                    fg = [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((fg >> s) & 255) + ((bg >> s) & 255)) / 2) << s);
+                }
+                if cell.attrs & INVERSE != 0 {
+                    (fg, bg) = (bg, fg);
+                }
+                if grid.cursor_visible && (x, y) == (grid.cx, grid.cy) {
                     (fg, bg) = (bg, fg); // el cursor es la celda con colores invertidos
                 }
                 let (ox, oy) = (x * self.cw, y * self.ch);
@@ -38,6 +48,12 @@ impl Font {
                 }
                 if cell.ch != ' ' {
                     self.draw_glyph(buf, width, cell.ch, ox, oy, fg, bg);
+                }
+                if cell.attrs & UNDERLINE != 0 {
+                    // línea de 1px cerca del fondo de la celda
+                    if let Some(px) = buf.get_mut((oy + self.ch - 2) * width + ox..(oy + self.ch - 2) * width + (ox + self.cw).min(width)) {
+                        px.fill(fg);
+                    }
                 }
             }
         }
