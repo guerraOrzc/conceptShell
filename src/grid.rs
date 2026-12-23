@@ -1,4 +1,10 @@
+use std::collections::VecDeque;
 use vte::{Params, Perform};
+
+// shortcut: historial de 10_000 filas, cada una una Vec<Cell> (~16 bytes/celda); subir si hace falta, o comprimir.
+const HIST_MAX: usize = 10_000;
+// Posición absoluta: (línea, columna). La línea 0 es la más vieja del historial.
+pub type Pos = (usize, usize);
 
 pub const FG: u32 = 0xdddddd;
 pub const BG: u32 = 0x0b2a4a;
@@ -59,12 +65,19 @@ pub struct Grid {
     saved: Saved,
     saved_alt: Saved, // cursor guardado por ?1049
     prev: Vec<Cell>,          // las celdas de la última vez que dibujamos
-    prev_cur: (usize, usize, bool), // y dónde estaba el cursor (y si se veía)
+    prev_cur: (usize, usize, bool), // y dónde estaba el cursor (y si se veía: visible && foco && parpadeo)
     pub app_cursor: bool,     // DECCKM (?1): flechas mandan ESC O x en vez de ESC [ x
     pub autowrap: bool,       // ?7
     pub cursor_visible: bool, // ?25
+    pub focused: bool,        // la ventana tiene el foco (si no: cursor hueco)
+    pub blink_on: bool,       // fase del parpadeo del cursor (main.rs lo alterna)
     pub bracketed_paste: bool, // ?2004
     pub replies: Vec<u8>,     // respuestas para el shell (DA, DSR...)
+    history: VecDeque<Vec<Cell>>, // filas que salieron por arriba (pantalla principal)
+    pub view: usize,          // líneas que estamos scrolleadas hacia atrás (0 = en vivo)
+    sel: Option<(Pos, Pos)>,  // selección, en coordenadas absolutas
+    force: bool,              // redibujar todo en la próxima vez
+    origin: usize,            // scroll barato: la fila lógica 0 está en la física `origin` (ver scroll_up); fuera del parser siempre 0
 }
 
 impl Grid {
@@ -74,22 +87,45 @@ impl Grid {
             cx: 0, cy: 0, fg: FG, bg: BG, attrs: 0, top: 0, bot: rows - 1,
             saved: (0, 0, FG, BG, 0), saved_alt: (0, 0, FG, BG, 0),
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
-            app_cursor: false, autowrap: true, cursor_visible: true, bracketed_paste: false, replies: Vec::new(),
+            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
+            history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
         }
     }
 
     // Una celda vacía con el fondo actual (como xterm: borrar usa el color de fondo).
+    // Deja las filas en orden físico (origin = 0). Hay que llamarlo antes de tocar `cells` por índice lineal.
+    pub fn norm(&mut self) {
+        if self.origin != 0 {
+            self.cells.rotate_left(self.origin * self.cols);
+            self.origin = 0;
+        }
+    }
+
     fn blank(&self) -> Cell {
         Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: 0 }
     }
 
     // Filas (de texto) que cambiaron desde la última llamada. None = nada cambió.
     pub fn filas_sucias(&mut self) -> Option<std::ops::Range<usize>> {
-        let cur = (self.cx, self.cy, self.cursor_visible);
+        self.norm();
+        let cur = (self.cx, self.cy, self.cursor_visible && self.focused && self.blink_on);
         let cursor_cambio = cur != self.prev_cur;
+        // si cambia el texto bajo la selección (en vivo), la selección se borra
+        if self.sel.is_some() && self.view == 0 {
+            let base = self.history.len();
+            if (0..self.rows).any(|y| self.fila_cambio(y) && self.sel_toca(base + y)) {
+                self.sel = None;
+                self.force = true;
+            }
+        }
+        if self.force {
+            self.force = false;
+            self.prev.copy_from_slice(&self.cells);
+            self.prev_cur = cur;
+            return Some(0..self.rows);
+        }
         let mut sucias = (0..self.rows).filter(|&y| {
-            let r = y * self.cols..(y + 1) * self.cols;
-            self.cells[r.clone()] != self.prev[r] || (cursor_cambio && (y == self.cy || y == self.prev_cur.1))
+            self.fila_cambio(y) || (cursor_cambio && (y == self.cy || y == self.prev_cur.1))
         });
         let primera = sucias.next()?;
         let ultima = sucias.last().unwrap_or(primera);
@@ -98,9 +134,146 @@ impl Grid {
         Some(primera..ultima + 1)
     }
 
+    fn fila_cambio(&self, y: usize) -> bool {
+        let r = y * self.cols..(y + 1) * self.cols;
+        self.cells[r.clone()] != self.prev[r]
+    }
+
+    fn sel_norm(&self) -> Option<(Pos, Pos)> {
+        self.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+    }
+
+    fn sel_toca(&self, abs: usize) -> bool {
+        self.sel_norm().is_some_and(|(a, b)| a.0 <= abs && abs <= b.0)
+    }
+
+    pub fn is_selected(&self, abs: usize, x: usize) -> bool {
+        self.sel_norm().is_some_and(|(a, b)| a <= (abs, x) && (abs, x) <= b)
+    }
+
+    pub fn set_sel(&mut self, s: Option<(Pos, Pos)>) {
+        if s != self.sel {
+            self.sel = s;
+            self.force = true;
+        }
+    }
+
+    pub fn is_alt(&self) -> bool {
+        self.in_alt
+    }
+
+    // Línea absoluta (historial primero, luego la pantalla).
+    fn line(&self, abs: usize) -> Option<&[Cell]> {
+        let h = self.history.len();
+        if abs < h {
+            Some(&self.history[abs])
+        } else if abs - h < self.rows {
+            Some(&self.cells[(abs - h) * self.cols..(abs - h + 1) * self.cols])
+        } else {
+            None
+        }
+    }
+
+    // Línea absoluta de la fila `y` de la pantalla tal como se ve ahora (con el scroll).
+    pub fn abs_line(&self, y: usize) -> usize {
+        self.history.len().saturating_sub(self.view) + y
+    }
+
+    // La celda que se ve en (x, y), mirando el historial si view > 0.
+    pub fn cell_at(&self, x: usize, y: usize) -> Cell {
+        self.line(self.abs_line(y)).and_then(|r| r.get(x)).copied().unwrap_or(BLANK)
+    }
+
+    // Mueve la vista `delta` líneas (positivo = hacia atrás). true si cambió.
+    pub fn scroll_view(&mut self, delta: isize) -> bool {
+        let nuevo = (self.view as isize + delta).clamp(0, self.history.len() as isize) as usize;
+        let cambio = nuevo != self.view;
+        self.view = nuevo;
+        self.force |= cambio;
+        cambio
+    }
+
+    // Vuelve a la vista en vivo.
+    pub fn snap(&mut self) {
+        if self.view != 0 {
+            self.view = 0;
+            self.force = true;
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.view = 0;
+        self.sel = None;
+        self.force = true;
+    }
+
+    // Cmd+K: borra pantalla e historial (el shell redibuja el prompt).
+    pub fn clear_all(&mut self) {
+        let b = self.blank();
+        self.cells.fill(b);
+        (self.cx, self.cy) = (0, 0);
+        self.clear_history();
+    }
+
+    // Guarda la fila `y` de la pantalla en el historial. Con el tope lleno reusa el Vec más viejo (sin alocar).
+    fn push_hist(&mut self, y: usize) {
+        let c = self.cols;
+        let fila = &self.cells[y * c..(y + 1) * c];
+        let lleno = self.history.len() >= HIST_MAX;
+        let mut v = if lleno { self.history.pop_front().unwrap() } else { Vec::with_capacity(c) };
+        v.clear();
+        v.extend_from_slice(fila);
+        self.history.push_back(v);
+        if lleno {
+            // los índices absolutos se corren una línea
+            if let Some((a, b)) = &mut self.sel {
+                a.0 = a.0.saturating_sub(1);
+                b.0 = b.0.saturating_sub(1);
+            }
+        }
+    }
+
+    // Texto entre dos posiciones (inclusive): sin espacios al final de cada línea, unido con '\n'.
+    // shortcut: no sabemos qué líneas son wrap suave, así que siempre ponemos '\n'.
+    pub fn text_between(&self, a: Pos, b: Pos) -> String {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let mut out = Vec::new();
+        for l in lo.0..=hi.0 {
+            let Some(row) = self.line(l) else { break };
+            let from = if l == lo.0 { lo.1 } else { 0 };
+            let to = if l == hi.0 { hi.1.saturating_add(1) } else { usize::MAX };
+            let s: String = row.iter().skip(from).take(to.saturating_sub(from)).map(|c| c.ch).collect();
+            out.push(s.trim_end().to_string());
+        }
+        out.join("\n")
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.sel_norm().map(|(a, b)| self.text_between(a, b))
+    }
+
+    // Rango de la palabra (letras no blancas contiguas) bajo la posición.
+    pub fn word_range(&self, (abs, col): Pos) -> (Pos, Pos) {
+        let Some(row) = self.line(abs) else { return ((abs, col), (abs, col)) };
+        let es = |x: usize| row.get(x).is_some_and(|c| !c.ch.is_whitespace());
+        if !es(col) {
+            return ((abs, col), (abs, col));
+        }
+        let (mut a, mut b) = (col, col);
+        while a > 0 && es(a - 1) {
+            a -= 1;
+        }
+        while es(b + 1) {
+            b += 1;
+        }
+        ((abs, a), (abs, b))
+    }
+
     // Cambia el tamaño. Si el cursor queda fuera, se pierden las filas de ARRIBA
     // (se conservan las de abajo, cerca del cursor) y el cursor las sigue.
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.norm();
         let shift = (self.cy + 1).saturating_sub(rows);
         let copia = |old: &[Cell], (oc, or): (usize, usize)| {
             let mut new = vec![BLANK; cols * rows];
@@ -112,6 +285,15 @@ impl Grid {
             new
         };
         let old = (self.cols, self.rows);
+        if !self.in_alt {
+            // las filas de arriba que se pierden van al historial
+            for y in 0..shift.min(self.rows) {
+                self.push_hist(y);
+            }
+        }
+        self.sel = None;
+        self.view = self.view.min(self.history.len());
+        self.force = true;
         self.cells = copia(&self.cells, old);
         self.alt = copia(&self.alt, old);
         self.prev = vec![Cell { ch: '\0', ..BLANK }; cols * rows]; // fuerza redibujar todo
@@ -144,6 +326,21 @@ impl Grid {
     fn scroll_up(&mut self, top: usize, n: usize) {
         let (c, bot) = (self.cols, self.bot);
         let n = n.min(bot + 1 - top);
+        // camino rápido (flood tipo `yes`): pantalla completa, una línea → solo giramos `origin`, sin mover memoria
+        if top == 0 && bot + 1 == self.rows && n == 1 && !self.in_alt {
+            let o = self.origin;
+            self.push_hist(o);
+            let b = self.blank();
+            self.cells[o * c..(o + 1) * c].fill(b);
+            self.origin = (o + 1) % self.rows;
+            return;
+        }
+        self.norm();
+        if top == 0 && !self.in_alt {
+            for y in 0..n {
+                self.push_hist(y);
+            }
+        }
         self.cells.copy_within((top + n) * c..(bot + 1) * c, top * c);
         let b = self.blank();
         self.cells[(bot + 1 - n) * c..(bot + 1) * c].fill(b);
@@ -213,6 +410,7 @@ impl Grid {
 
 impl Perform for Grid {
     fn print(&mut self, c: char) {
+        self.snap();
         if self.cx >= self.cols {
             if self.autowrap {
                 self.cx = 0;
@@ -221,11 +419,13 @@ impl Perform for Grid {
                 self.cx = self.cols - 1;
             }
         }
-        self.cells[self.cy * self.cols + self.cx] = Cell { ch: c, fg: self.fg, bg: self.bg, attrs: self.attrs };
+        let fila = (self.origin + self.cy) % self.rows;
+        self.cells[fila * self.cols + self.cx] = Cell { ch: c, fg: self.fg, bg: self.bg, attrs: self.attrs };
         self.cx += 1;
     }
 
     fn execute(&mut self, byte: u8) {
+        self.snap();
         match byte {
             b'\n' | 0x0b | 0x0c => self.linefeed(),
             b'\r' => self.cx = 0,
@@ -236,6 +436,7 @@ impl Perform for Grid {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _: bool, byte: u8) {
+        self.norm();
         if !intermediates.is_empty() {
             return;
         }
@@ -257,6 +458,8 @@ impl Perform for Grid {
         if ignore {
             return;
         }
+        self.snap();
+        self.norm();
         let p: Vec<usize> = params.iter().map(|s| s[0] as usize).collect();
         // Primer número; 0 o ausente cuenta como `default`.
         let n = |default: usize| p.first().copied().filter(|&v| v != 0).unwrap_or(default);
@@ -307,7 +510,8 @@ impl Perform for Grid {
                         self.cells[..self.cy * cols].fill(b);
                         self.clear_row(0, (self.cx + 1).min(cols));
                     }
-                    _ => self.cells.fill(b), // 2 (y 3): toda la pantalla
+                    3 => self.clear_history(),
+                    _ => self.cells.fill(b), // 2: toda la pantalla
                 }
             }
             'K' => match p0 {
@@ -435,6 +639,7 @@ mod tests {
 
     fn feed(g: &mut Grid, s: &str) {
         vte::Parser::new().advance(g, s.as_bytes());
+        g.norm();
     }
     fn row(g: &Grid, y: usize) -> String {
         let s: String = g.cells[y * g.cols..(y + 1) * g.cols].iter().map(|c| c.ch).collect();
@@ -467,6 +672,57 @@ mod tests {
         let mut g = Grid::new(10, 2);
         feed(&mut g, "uno\r\ndos\r\ntres");
         assert_eq!((row(&g, 0).as_str(), row(&g, 1).as_str()), ("dos", "tres"));
+    }
+
+    #[test]
+    fn historial_y_tope() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "uno\r\ndos\r\ntres");
+        assert_eq!(g.history.len(), 1);
+        assert_eq!(g.history[0][0].ch, 'u');
+        for _ in 0..HIST_MAX + 5 {
+            feed(&mut g, "\r\nx");
+        }
+        assert_eq!(g.history.len(), HIST_MAX);
+    }
+
+    #[test]
+    fn alterna_y_region_no_guardan() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "\x1b[?1049hA\r\nB\r\nC\r\nD\r\nE\x1b[?1049l");
+        assert_eq!(g.history.len(), 0);
+        feed(&mut g, "\x1b[2;3r\x1b[3;1H\n\n");
+        assert_eq!(g.history.len(), 0);
+    }
+
+    #[test]
+    fn vista_lee_historial() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "uno\r\ndos\r\ntres");
+        assert_eq!(g.cell_at(0, 0).ch, 'd');
+        assert!(g.scroll_view(1));
+        assert_eq!((g.cell_at(0, 0).ch, g.cell_at(0, 1).ch), ('u', 'd'));
+        assert!(!g.scroll_view(5) || g.view == 1);
+        feed(&mut g, "z");
+        assert_eq!(g.view, 0);
+    }
+
+    #[test]
+    fn texto_entre_dos_lineas() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "uno dos\r\ntres  \r\ncuatro");
+        // abs 0 = "uno dos" (historial), 1 = "tres", 2 = "cuatro"
+        assert_eq!(g.text_between((0, 4), (1, 2)), "dos\ntre");
+        assert_eq!(g.text_between((1, 2), (0, 4)), "dos\ntre");
+        assert_eq!(g.text_between((1, 0), (1, usize::MAX)), "tres");
+        assert_eq!(g.word_range((0, 5)), ((0, 4), (0, 6)));
+    }
+
+    #[test]
+    fn borrar_historial() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "a\r\nb\r\nc\x1b[3J");
+        assert_eq!(g.history.len(), 0);
     }
 
     #[test]
@@ -530,5 +786,24 @@ mod tests {
         let mut g = Grid::new(5, 2);
         feed(&mut g, "abcde\x08\x08X");
         assert_eq!(row(&g, 0), "abXde");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    // Mide el parseo de `yes` (líneas "y\n"): cargo test --release -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_yes() {
+        let data = "y\n".repeat(512 * 1024); // 1 MB
+        let mut g = Grid::new(120, 40);
+        let mut p = vte::Parser::new();
+        let t = std::time::Instant::now();
+        p.advance(&mut g, data.as_bytes());
+        g.norm();
+        let s = t.elapsed().as_secs_f64();
+        println!("yes: {:.3}s, {:.1} MB/s", s, data.len() as f64 / 1e6 / s);
     }
 }

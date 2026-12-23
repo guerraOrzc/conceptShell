@@ -12,9 +12,15 @@ pub struct Font {
 }
 
 impl Font {
-    pub fn new(px: f32) -> Font {
-        let data = std::fs::read("/System/Library/Fonts/Menlo.ttc").expect("no encuentro Menlo");
-        let font = Fd::from_bytes(data, FontSettings { collection_index: 0, scale: px, ..Default::default() }).unwrap();
+    pub fn new(path: &str, index: u32, px: f32) -> Font {
+        let load = |path: &str, index: u32| {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Fd::from_bytes(data, FontSettings { collection_index: index, scale: px, ..Default::default() }).map_err(|e| e.to_string())
+        };
+        let font = load(path, index).unwrap_or_else(|e| {
+            eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
+            load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
+        });
         let lm = font.horizontal_line_metrics(px).unwrap();
         let cw = font.metrics('M', px).advance_width.round() as usize;
         Font { font, px, cw, ch: lm.new_line_size.ceil() as usize, ascent: lm.ascent.round() as i32, cache: HashMap::new() }
@@ -25,7 +31,7 @@ impl Font {
         buf.fill(crate::grid::BG);
         for y in 0..grid.rows {
             for x in 0..grid.cols {
-                let cell = grid.cells[y * grid.cols + x];
+                let cell = grid.cell_at(x, y);
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
                 // negrita = variante brillante de los colores 0-7
                 if let (true, Some(i)) = (cell.attrs & BOLD != 0, COLORS[..8].iter().position(|&c| c == fg)) {
@@ -37,7 +43,11 @@ impl Font {
                 if cell.attrs & INVERSE != 0 {
                     (fg, bg) = (bg, fg);
                 }
-                if grid.cursor_visible && (x, y) == (grid.cx, grid.cy) {
+                let es_cursor = grid.view == 0 && grid.cursor_visible && (x, y) == (grid.cx, grid.cy);
+                if grid.is_selected(grid.abs_line(y), x) {
+                    (fg, bg) = (bg, fg); // selección: colores invertidos
+                }
+                if es_cursor && grid.focused && grid.blink_on {
                     (fg, bg) = (bg, fg); // el cursor es la celda con colores invertidos
                 }
                 let (ox, oy) = (x * self.cw, y * self.ch);
@@ -48,6 +58,13 @@ impl Font {
                 }
                 if cell.ch != ' ' {
                     self.draw_glyph(buf, width, cell.ch, ox, oy, fg, bg);
+                }
+                if es_cursor && !grid.focused {
+                    // sin foco: cursor hueco (solo el borde de la celda)
+                    for (i, row) in buf.chunks_mut(width).skip(oy).take(self.ch).enumerate() {
+                        let Some(px) = row.get_mut(ox..(ox + self.cw).min(width)) else { continue };
+                        if i == 0 || i == self.ch - 1 { px.fill(fg) } else if let [a, .., b] = px { (*a, *b) = (fg, fg) }
+                    }
                 }
                 if cell.attrs & UNDERLINE != 0 {
                     // línea de 1px cerca del fondo de la celda

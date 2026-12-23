@@ -15,6 +15,44 @@ pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Optio
     map_key(&ev.logical_key, ev.text.as_deref(), base, mods, app_cursor)
 }
 
+// Texto a pegar -> bytes para el pty. Siempre quita ESC (evita inyectar ESC[201~ o comandos).
+// Con bracketed paste lo envuelve; si no, los saltos de línea pasan a '\r'.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let limpio = text.replace('\x1b', "");
+    if bracketed {
+        return [b"\x1b[200~", limpio.as_bytes(), b"\x1b[201~"].concat();
+    }
+    limpio.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+}
+
+// Copia al portapapeles con pbcopy; pega con pbpaste.
+pub fn copiar(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if let Ok(mut h) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+        if let Some(mut si) = h.stdin.take() {
+            let _ = si.write_all(text.as_bytes());
+        }
+        let _ = h.wait();
+    }
+}
+
+pub fn pegado() -> String {
+    let out = std::process::Command::new("pbpaste").output().map(|o| o.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// Estado del mouse (lo usa main.rs).
+#[derive(Default)]
+pub struct Mouse {
+    pub pos: (f64, f64),
+    pub drag: bool,
+    pub anchor: (usize, usize),
+    pub acc: f64, // píxeles de trackpad acumulados
+    pub last_click: Option<std::time::Instant>,
+    pub clicks: u8,
+}
+
 // Parámetro de modificadores de xterm: 1 + (shift 1 | alt 2 | ctrl 4).
 fn mod_param(mods: ModifiersState) -> u8 {
     1 + mods.shift_key() as u8 + 2 * mods.alt_key() as u8 + 4 * mods.control_key() as u8
@@ -140,6 +178,11 @@ mod tests {
         assert_eq!(k(Key::Named(NamedKey::F5), N, false), Some(b"\x1b[15~".to_vec()));
         assert_eq!(k(Key::Named(NamedKey::PageUp), N, false), Some(b"\x1b[5~".to_vec()));
         assert_eq!(k(Key::Named(NamedKey::Delete), ModifiersState::SHIFT, false), Some(b"\x1b[3;2~".to_vec()));
+    }
+    #[test]
+    fn pegar_limpio() {
+        assert_eq!(paste_bytes("a\x1b[201~b", true), b"\x1b[200~a[201~b\x1b[201~".to_vec());
+        assert_eq!(paste_bytes("l1\nl2\r\nl3\x1bX", false), b"l1\rl2\rl3X".to_vec());
     }
     #[test]
     fn ctrl_corchete() {

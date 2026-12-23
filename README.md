@@ -20,3 +20,15 @@ Abre una ventana con zsh (`$SHELL`). Funcionan `ls`, `echo`, colores básicos, B
 ## Tests
 
     cargo test
+
+## Configuración
+
+Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios; claves desconocidas se ignoran):
+
+    # font_size = 16
+    # font_path = /System/Library/Fonts/Menlo.ttc
+    # font_index = 0          # para archivos .ttc
+    # shell = /bin/zsh        # por defecto $SHELL
+    # cursor_blink = true
+    # background = #1e1e1e    # guardado, los temas aún no se aplican
+    # foreground = #d4d4d4
