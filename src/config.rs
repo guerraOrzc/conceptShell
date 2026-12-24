@@ -5,7 +5,7 @@ pub struct Config {
     pub font_index: u32,
     pub shell: String,
     pub cursor_blink: bool,
-    // shortcut: los temas aún no están conectados (grid/render usan colores fijos); se guardan para después
+    pub padding: f32, // margen en px lógicos
     pub background: Option<u32>,
     pub foreground: Option<u32>,
 }
@@ -18,6 +18,7 @@ impl Default for Config {
             font_index: 0,
             shell: std::env::var("SHELL").unwrap_or("/bin/zsh".into()),
             cursor_blink: true,
+            padding: 8.0,
             background: None,
             foreground: None,
         }
@@ -48,6 +49,7 @@ pub fn parse(text: &str) -> Config {
             "font_index" => v.parse().ok().map(|i| c.font_index = i).is_some(),
             "shell" => !v.is_empty() && { c.shell = v.into(); true },
             "cursor_blink" => v.parse().ok().map(|b| c.cursor_blink = b).is_some(),
+            "padding" => v.parse().ok().filter(|s: &f32| *s >= 0.0 && *s <= 200.0).map(|s| c.padding = s).is_some(),
             "background" => color(v).map(|x| c.background = Some(x)).is_some(),
             "foreground" => color(v).map(|x| c.foreground = Some(x)).is_some(),
             _ => continue, // clave desconocida: se ignora
@@ -85,6 +87,15 @@ mod tests {
     fn clave_desconocida_se_ignora() {
         let c = parse("nada = 1\nshell = /bin/bash");
         assert_eq!(c.shell, "/bin/bash");
+    }
+
+    #[test]
+    fn padding() {
+        assert_eq!(parse("").padding, 8.0);
+        assert_eq!(parse("padding = 12").padding, 12.0);
+        assert_eq!(parse("padding = 0").padding, 0.0);
+        assert_eq!(parse("padding = -3").padding, 8.0);
+        assert_eq!(parse("padding = mucho").padding, 8.0);
     }
 
     #[test]

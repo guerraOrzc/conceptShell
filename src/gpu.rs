@@ -115,6 +115,11 @@ impl Gpu {
         (texture, bind)
     }
 
+    // Fuerza subir todo el frame en el próximo present (p. ej. cambió la fuente).
+    pub fn invalidar(&mut self) {
+        self.completo = true;
+    }
+
     // Si cambió el tamaño de la ventana: reconfigura la surface y rehace textura y Vec.
     pub fn resize(&mut self, w: u32, h: u32) {
         if (w, h) == (self.config.width, self.config.height) {

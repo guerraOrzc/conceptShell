@@ -30,5 +30,8 @@ Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios; 
     # font_index = 0          # para archivos .ttc
     # shell = /bin/zsh        # por defecto $SHELL
     # cursor_blink = true
-    # background = #1e1e1e    # guardado, los temas aún no se aplican
-    # foreground = #d4d4d4
+    # padding = 8             # margen en px lógicos alrededor de la grilla
+    # background = #1e1e1e    # tema: fondo
+    # foreground = #d4d4d4    # tema: texto
+
+Atajos de fuente: Cmd+= / Cmd++ más grande, Cmd+- más pequeña, Cmd+0 tamaño del config (8–48 pt).

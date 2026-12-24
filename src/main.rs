@@ -51,6 +51,19 @@ struct App {
     ready: Option<Ready>, // se crea en `resumed`, cuando ya se puede abrir la ventana
     tecla:Option<Instant>,
     mouse: input::Mouse,
+    size: f32,  // tamaño de fuente actual en pt lógicos (Cmd +/-/0 lo cambian)
+    scale: f64, // factor de escala de la pantalla actual
+}
+
+// Columnas y filas que caben en `w`x`h` píxeles dejando `pad` de margen por cada lado.
+fn celdas(w: usize, h: usize, pad: usize, cw: usize, ch: usize) -> (usize, usize) {
+    ((w.saturating_sub(2 * pad) / cw).max(1), (h.saturating_sub(2 * pad) / ch).max(1))
+}
+
+// Píxel -> (columna, fila), restando el margen y sin salirse de la grilla.
+fn pixel_a_celda(pos: (f64, f64), pad: usize, cw: usize, ch: usize, cols: usize, rows: usize) -> (usize, usize) {
+    let f = |v: f64, d: usize, n: usize| ((v - pad as f64).max(0.0) as usize / d).min(n - 1);
+    (f(pos.0, cw, cols), f(pos.1, ch, rows))
 }
 
 impl App {
@@ -58,10 +71,20 @@ impl App {
     fn fit(&mut self) {
         let Some(r) = &self.ready else { return };
         let size = r.window.inner_size();
-        let cols = (size.width as usize / r.font.cw).max(1);
-        let rows = (size.height as usize / r.font.ch).max(1);
+        let (cols, rows) = celdas(size.width as usize, size.height as usize, r.font.pad, r.font.cw, r.font.ch);
         self.grid.resize(cols, rows);
         r.pty.resize(cols as u16, rows as u16);
+    }
+
+    // Reconstruye la fuente con `self.size` y la escala dada; reajusta la grilla y redibuja todo.
+    fn aplicar_fuente(&mut self, scale: f64) {
+        self.scale = scale;
+        let Some(r) = &mut self.ready else { return };
+        r.font.set_px(self.size * scale as f32);
+        r.font.pad = (self.cfg.padding as f64 * scale).round() as usize;
+        r.gpu.invalidar();
+        self.fit();
+        self.redraw();
     }
 
     // Parsea salida del shell durante ~8 ms como máximo. Si queda más, pide otro redibujo (a ritmo de vsync,
@@ -116,10 +139,13 @@ impl ApplicationHandler<()> for App {
         let attrs = Window::default_attributes().with_title("terminal").with_inner_size(LogicalSize::new(800, 500));
         let window = Arc::new(el.create_window(attrs).unwrap());
         let gpu = gpu::Gpu::new(window.clone());
-        let font = render::Font::new(&self.cfg.font_path, self.cfg.font_index, self.cfg.font_size * window.scale_factor() as f32);
+        self.scale = window.scale_factor();
+        let mut font = render::Font::new(&self.cfg.font_path, self.cfg.font_index, self.size * self.scale as f32);
+        font.pad = (self.cfg.padding as f64 * self.scale).round() as usize;
+        font.bg = self.cfg.background.unwrap_or(grid::BG);
         let sz = window.inner_size();
-        let (c, f) = ((sz.width as usize / font.cw).max(1) as u16, (sz.height as usize / font.ch).max(1) as u16);
-        let pty = pty::Pty::spawn(c, f, &self.cfg.shell, self.proxy.clone());
+        let (c, f) = celdas(sz.width as usize, sz.height as usize, font.pad, font.cw, font.ch);
+        let pty = pty::Pty::spawn(c as u16, f as u16, &self.cfg.shell, self.proxy.clone());
         self.ready = Some(Ready { window, gpu, font, pty });
         self.fit();
     }
@@ -164,6 +190,7 @@ impl ApplicationHandler<()> for App {
                     r.window.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.aplicar_fuente(scale_factor),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::Resized(_) => {
                 self.fit();
@@ -201,7 +228,8 @@ impl ApplicationHandler<()> for App {
                 r.font.draw(&mut r.gpu.buf, size.width as usize, &self.grid);
                 let draw = t.elapsed();
                 // filas de texto sucias -> filas de píxeles (cada fila de texto mide `ch` píxeles)
-                let filas = self.grid.filas_sucias().map(|f| f.start * r.font.ch..f.end * r.font.ch).unwrap_or(0..0);
+                let (ch, pad) = (r.font.ch, r.font.pad);
+                let filas = self.grid.filas_sucias().map(|f| pad + f.start * ch..pad + f.end * ch).unwrap_or(0..0);
                 let n = filas.len();
                 let Some((acquire, gpu)) = r.gpu.present(filas) else { return };
                 dbg(format_args!("redraw draw={draw:?} acquire={acquire:?} gpu={gpu:?}"));
@@ -219,12 +247,17 @@ impl ApplicationHandler<()> for App {
 
 fn main() {
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
+    let cfg = config::load();
+    let mut grid = Grid::new(80, 24);
+    grid.set_default_colors(cfg.foreground.unwrap_or(grid::FG), cfg.background.unwrap_or(grid::BG));
     let mut app = App {
         proxy: event_loop.create_proxy(),
-        cfg: config::load(),
+        size: cfg.font_size,
+        scale: 1.0,
+        cfg,
         exited: false,
         next_blink: Instant::now() + BLINK,
-        grid: Grid::new(80, 24),
+        grid,
         parser: vte::Parser::new(),
         mods: ModifiersState::empty(),
         ready: None,
@@ -253,8 +286,7 @@ impl App {
     // Posición del cursor del mouse como (línea absoluta, columna).
     fn pos_abs(&self) -> Option<(usize, usize)> {
         let r = self.ready.as_ref()?;
-        let x = (self.mouse.pos.0.max(0.0) as usize / r.font.cw).min(self.grid.cols - 1);
-        let y = (self.mouse.pos.1.max(0.0) as usize / r.font.ch).min(self.grid.rows - 1);
+        let (x, y) = pixel_a_celda(self.mouse.pos, r.font.pad, r.font.cw, r.font.ch, self.grid.cols, self.grid.rows);
         Some((self.grid.abs_line(y), x))
     }
 
@@ -278,6 +310,16 @@ impl App {
                 "k" => {
                     self.grid.clear_all();
                     self.escribir(b"\x0c");
+                }
+                "=" | "+" | "-" | "0" => {
+                    let c = c.as_str();
+                    self.size = match c {
+                        "-" => self.size - 1.0,
+                        "0" => self.cfg.font_size,
+                        _ => self.size + 1.0,
+                    }
+                    .clamp(8.0, 48.0);
+                    self.aplicar_fuente(self.scale);
                 }
                 _ => return false, // Cmd+Q etc: el menú por defecto
             }
@@ -343,5 +385,25 @@ impl App {
             _ => Some(((p.0, 0), (p.0, usize::MAX))),
         });
         self.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_con_margen() {
+        // margen 10, celda 8x16: el píxel (10,10) es la celda (0,0); (18,26) la (1,1)
+        assert_eq!(pixel_a_celda((10.0, 10.0), 10, 8, 16, 80, 24), (0, 0));
+        assert_eq!(pixel_a_celda((18.0, 26.0), 10, 8, 16, 80, 24), (1, 1));
+        assert_eq!(pixel_a_celda((3.0, 2.0), 10, 8, 16, 80, 24), (0, 0)); // dentro del margen
+        assert_eq!(pixel_a_celda((9999.0, 9999.0), 10, 8, 16, 80, 24), (79, 23)); // fuera: se recorta
+    }
+
+    #[test]
+    fn celdas_restan_margen() {
+        assert_eq!(celdas(820, 532, 10, 8, 16), (100, 32));
+        assert_eq!(celdas(5, 5, 10, 8, 16), (1, 1));
     }
 }

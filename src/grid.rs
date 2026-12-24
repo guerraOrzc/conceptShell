@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 // shortcut: historial de 10_000 filas, cada una una Vec<Cell> (~16 bytes/celda); subir si hace falta, o comprimir.
@@ -20,6 +21,8 @@ pub const DIM: u8 = 2;
 pub const ITALIC: u8 = 4; // se guarda, no se dibuja
 pub const UNDERLINE: u8 = 8;
 pub const INVERSE: u8 = 16;
+pub const WIDE: u8 = 32;   // carácter ancho (emoji, CJK): ocupa esta celda y la siguiente
+pub const SPACER: u8 = 64; // la celda de la derecha de un carácter ancho (no se dibuja)
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Cell {
@@ -78,6 +81,11 @@ pub struct Grid {
     sel: Option<(Pos, Pos)>,  // selección, en coordenadas absolutas
     force: bool,              // redibujar todo en la próxima vez
     origin: usize,            // scroll barato: la fila lógica 0 está en la física `origin` (ver scroll_up); fuera del parser siempre 0
+    wraps: Vec<bool>,         // por fila (física, rota con `origin`): terminó por autowrap (la siguiente es su continuación)
+    alt_wraps: Vec<bool>,     // lo mismo para la otra pantalla
+    hwrap: VecDeque<bool>,    // lo mismo para cada fila del historial
+    dfg: u32,                 // colores por defecto (el tema); set_default_colors los cambia
+    dbg: u32,
 }
 
 impl Grid {
@@ -89,6 +97,7 @@ impl Grid {
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
             app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
+            wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG,
         }
     }
 
@@ -97,12 +106,33 @@ impl Grid {
     pub fn norm(&mut self) {
         if self.origin != 0 {
             self.cells.rotate_left(self.origin * self.cols);
+            self.wraps.rotate_left(self.origin);
             self.origin = 0;
         }
     }
 
     fn blank(&self) -> Cell {
         Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: 0 }
+    }
+
+    // Celda vacía con los colores por defecto (relleno al cambiar de tamaño).
+    fn dblank(&self) -> Cell {
+        Cell { ch: ' ', fg: self.dfg, bg: self.dbg, attrs: 0 }
+    }
+
+    // Cambia los colores por defecto (tema). Las celdas que ya existen conservan su color;
+    // las vacías o borradas desde ahora usan los nuevos. El lápiz sigue el cambio si estaba en el default.
+    pub fn set_default_colors(&mut self, fg: u32, bg: u32) {
+        let (ofg, obg) = (self.dfg, self.dbg);
+        let sw = |t: &mut u32, o: u32, n: u32| if *t == o { *t = n };
+        sw(&mut self.fg, ofg, fg);
+        sw(&mut self.bg, obg, bg);
+        for s in [&mut self.saved, &mut self.saved_alt] {
+            sw(&mut s.2, ofg, fg);
+            sw(&mut s.3, obg, bg);
+        }
+        (self.dfg, self.dbg) = (fg, bg);
+        self.force = true;
     }
 
     // Filas (de texto) que cambiaron desde la última llamada. None = nada cambió.
@@ -181,7 +211,7 @@ impl Grid {
 
     // La celda que se ve en (x, y), mirando el historial si view > 0.
     pub fn cell_at(&self, x: usize, y: usize) -> Cell {
-        self.line(self.abs_line(y)).and_then(|r| r.get(x)).copied().unwrap_or(BLANK)
+        self.line(self.abs_line(y)).and_then(|r| r.get(x)).copied().unwrap_or_else(|| self.dblank())
     }
 
     // Mueve la vista `delta` líneas (positivo = hacia atrás). true si cambió.
@@ -201,8 +231,15 @@ impl Grid {
         }
     }
 
+    // ¿La línea absoluta terminó por autowrap?
+    fn line_wrap(&self, abs: usize) -> bool {
+        let h = self.history.len();
+        if abs < h { self.hwrap[abs] } else { self.wraps.get(abs - h).copied().unwrap_or(false) }
+    }
+
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.hwrap.clear();
         self.view = 0;
         self.sel = None;
         self.force = true;
@@ -212,6 +249,7 @@ impl Grid {
     pub fn clear_all(&mut self) {
         let b = self.blank();
         self.cells.fill(b);
+        self.wraps.fill(false);
         (self.cx, self.cy) = (0, 0);
         self.clear_history();
     }
@@ -225,7 +263,9 @@ impl Grid {
         v.clear();
         v.extend_from_slice(fila);
         self.history.push_back(v);
+        self.hwrap.push_back(self.wraps[y]);
         if lleno {
+            self.hwrap.pop_front();
             // los índices absolutos se corren una línea
             if let Some((a, b)) = &mut self.sel {
                 a.0 = a.0.saturating_sub(1);
@@ -235,18 +275,28 @@ impl Grid {
     }
 
     // Texto entre dos posiciones (inclusive): sin espacios al final de cada línea, unido con '\n'.
-    // shortcut: no sabemos qué líneas son wrap suave, así que siempre ponemos '\n'.
+    // Entre una fila con wrap suave y su continuación no va '\n'. Las celdas SPACER no cuentan.
     pub fn text_between(&self, a: Pos, b: Pos) -> String {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        let mut out = Vec::new();
+        let mut out = String::new();
+        let mut nl = false;
         for l in lo.0..=hi.0 {
             let Some(row) = self.line(l) else { break };
+            if nl {
+                out.push('\n');
+            }
             let from = if l == lo.0 { lo.1 } else { 0 };
             let to = if l == hi.0 { hi.1.saturating_add(1) } else { usize::MAX };
-            let s: String = row.iter().skip(from).take(to.saturating_sub(from)).map(|c| c.ch).collect();
-            out.push(s.trim_end().to_string());
+            let s: String = row.iter().skip(from).take(to.saturating_sub(from)).filter(|c| c.attrs & SPACER == 0).map(|c| c.ch).collect();
+            if l < hi.0 && self.line_wrap(l) {
+                out.push_str(&s);
+                nl = false;
+            } else {
+                out.push_str(s.trim_end());
+                nl = true;
+            }
         }
-        out.join("\n")
+        out
     }
 
     pub fn selection_text(&self) -> Option<String> {
@@ -256,7 +306,7 @@ impl Grid {
     // Rango de la palabra (letras no blancas contiguas) bajo la posición.
     pub fn word_range(&self, (abs, col): Pos) -> (Pos, Pos) {
         let Some(row) = self.line(abs) else { return ((abs, col), (abs, col)) };
-        let es = |x: usize| row.get(x).is_some_and(|c| !c.ch.is_whitespace());
+        let es = |x: usize| row.get(x).is_some_and(|c| !c.ch.is_whitespace() || c.attrs & SPACER != 0);
         if !es(col) {
             return ((abs, col), (abs, col));
         }
@@ -272,37 +322,125 @@ impl Grid {
 
     // Cambia el tamaño. Si el cursor queda fuera, se pierden las filas de ARRIBA
     // (se conservan las de abajo, cerca del cursor) y el cursor las sigue.
+    // Si cambia el ancho O el alto en la pantalla principal, se pasa por reflow (así al agrandar el alto
+    // vuelven las filas del historial y lo impreso sigue pegado al prompt); la alterna solo recorta.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.norm();
-        let shift = (self.cy + 1).saturating_sub(rows);
-        let copia = |old: &[Cell], (oc, or): (usize, usize)| {
-            let mut new = vec![BLANK; cols * rows];
-            for y in 0..rows.min(or.saturating_sub(shift)) {
-                for x in 0..cols.min(oc) {
-                    new[y * cols + x] = old[(y + shift) * oc + x];
+        self.sel = None;
+        if !self.in_alt && (cols, rows) != (self.cols, self.rows) {
+            self.reflow(cols, rows);
+            let d = self.dblank();
+            self.alt = vec![d; cols * rows];
+            self.alt_wraps = vec![false; rows];
+        } else {
+            let shift = (self.cy + 1).saturating_sub(rows);
+            let d = self.dblank();
+            let copia = |old: &[Cell], (oc, or): (usize, usize)| {
+                let mut new = vec![d; cols * rows];
+                for y in 0..rows.min(or.saturating_sub(shift)) {
+                    for x in 0..cols.min(oc) {
+                        new[y * cols + x] = old[(y + shift) * oc + x];
+                    }
+                }
+                new
+            };
+            let cw = |w: &[bool]| (0..rows).map(|y| w.get(y + shift).copied().unwrap_or(false)).collect::<Vec<bool>>();
+            let old = (self.cols, self.rows);
+            if !self.in_alt {
+                // las filas de arriba que se pierden van al historial
+                for y in 0..shift.min(self.rows) {
+                    self.push_hist(y);
                 }
             }
-            new
-        };
-        let old = (self.cols, self.rows);
-        if !self.in_alt {
-            // las filas de arriba que se pierden van al historial
-            for y in 0..shift.min(self.rows) {
-                self.push_hist(y);
-            }
+            self.cells = copia(&self.cells, old);
+            self.alt = copia(&self.alt, old);
+            self.wraps = cw(&self.wraps);
+            self.alt_wraps = cw(&self.alt_wraps);
+            self.cy -= shift;
         }
-        self.sel = None;
         self.view = self.view.min(self.history.len());
         self.force = true;
-        self.cells = copia(&self.cells, old);
-        self.alt = copia(&self.alt, old);
         self.prev = vec![Cell { ch: '\0', ..BLANK }; cols * rows]; // fuerza redibujar todo
         (self.cols, self.rows) = (cols, rows);
         self.cx = self.cx.min(cols - 1);
-        self.cy = (self.cy - shift).min(rows - 1);
+        self.cy = self.cy.min(rows - 1);
         (self.top, self.bot) = (0, rows - 1);
         self.saved.0 = self.saved.0.min(cols - 1);
         self.saved.1 = self.saved.1.min(rows - 1);
+    }
+
+    // Reflow de la pantalla principal (historial + pantalla): une las filas con wrap en líneas lógicas,
+    // las parte al ancho nuevo (sin cortar un carácter ancho), y deja el cursor en el mismo carácter.
+    // Lo de abajo del cursor que está vacío se descarta. Lo que sobra por arriba va al historial.
+    fn reflow(&mut self, cols: usize, rows: usize) {
+        let (oc, h) = (self.cols, self.history.len());
+        let d = self.dblank();
+        let mut last = self.cy;
+        for y in (self.cy + 1..self.rows).rev() {
+            if self.cells[y * oc..(y + 1) * oc].iter().any(|c| c.ch != ' ') {
+                last = y;
+                break;
+            }
+        }
+        let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let (mut cur, mut off, mut cpos) = (Vec::<Cell>::new(), None::<usize>, None);
+        for g in 0..=h + last {
+            let (row, wrapped) = if g < h {
+                (&self.history[g][..], self.hwrap[g])
+            } else {
+                let y = g - h;
+                (&self.cells[y * oc..(y + 1) * oc], self.wraps[y])
+            };
+            let mut n = row.len();
+            if !wrapped {
+                while n > 0 && row[n - 1].ch == ' ' && row[n - 1].attrs & (WIDE | SPACER) == 0 {
+                    n -= 1;
+                }
+            }
+            let start = cur.len();
+            for i in 0..n {
+                // un SPACER suelto (relleno cuando un ancho no cabía al final) no se conserva
+                if row[i].attrs & SPACER != 0 && !(i > 0 && row[i - 1].attrs & WIDE != 0) {
+                    continue;
+                }
+                cur.push(row[i]);
+            }
+            if g == h + self.cy {
+                off = Some(start + self.cx);
+            }
+            if !wrapped || g == h + last {
+                if let Some(o) = off {
+                    cur.resize(cur.len().max(o), d);
+                }
+                if let Some(p) = split_line(&cur, off, cols, d, &mut out) {
+                    cpos = Some(p);
+                }
+                cur.clear();
+                off = None;
+            }
+        }
+        let (ci, cc) = cpos.unwrap_or((out.len().saturating_sub(1), 0));
+        let shift = out.len().saturating_sub(rows).min(ci);
+        let mut cells = vec![d; cols * rows];
+        let mut wraps = vec![false; rows];
+        let mut hist = VecDeque::new();
+        let mut hwrap = VecDeque::new();
+        for (k, (r, w)) in out.into_iter().enumerate() {
+            if k < shift {
+                hist.push_back(r);
+                hwrap.push_back(w);
+            } else if k - shift < rows {
+                cells[(k - shift) * cols..(k - shift + 1) * cols].copy_from_slice(&r);
+                wraps[k - shift] = w;
+            }
+        }
+        while hist.len() > HIST_MAX {
+            hist.pop_front();
+            hwrap.pop_front();
+        }
+        (self.history, self.hwrap, self.cells, self.wraps) = (hist, hwrap, cells, wraps);
+        (self.cols, self.rows) = (cols, rows);
+        (self.cx, self.cy) = (cc, ci - shift);
     }
 
     fn linefeed(&mut self) {
@@ -332,6 +470,7 @@ impl Grid {
             self.push_hist(o);
             let b = self.blank();
             self.cells[o * c..(o + 1) * c].fill(b);
+            self.wraps[o] = false;
             self.origin = (o + 1) % self.rows;
             return;
         }
@@ -342,6 +481,8 @@ impl Grid {
             }
         }
         self.cells.copy_within((top + n) * c..(bot + 1) * c, top * c);
+        self.wraps.copy_within(top + n..bot + 1, top);
+        self.wraps[bot + 1 - n..bot + 1].fill(false);
         let b = self.blank();
         self.cells[(bot + 1 - n) * c..(bot + 1) * c].fill(b);
     }
@@ -351,6 +492,8 @@ impl Grid {
         let (c, bot) = (self.cols, self.bot);
         let n = n.min(bot + 1 - top);
         self.cells.copy_within(top * c..(bot + 1 - n) * c, (top + n) * c);
+        self.wraps.copy_within(top..bot + 1 - n, top + n);
+        self.wraps[top..top + n].fill(false);
         let b = self.blank();
         self.cells[top * c..(top + n) * c].fill(b);
     }
@@ -359,7 +502,41 @@ impl Grid {
     fn clear_row(&mut self, from: usize, to: usize) {
         let i = self.cy * self.cols;
         let b = self.blank();
+        self.split_at(i, from);
+        self.split_at(i, to);
         self.cells[i + from..i + to].fill(b);
+        if to == self.cols {
+            self.wraps[self.cy] = false;
+        }
+    }
+
+    // Si la columna x es la mitad derecha de un carácter ancho, deja las dos mitades en blanco
+    // (así un borrado o desplazamiento por el borde no deja mitades sueltas).
+    fn split_at(&mut self, base: usize, x: usize) {
+        if x > 0 && x < self.cols && self.cells[base + x].attrs & SPACER != 0 && self.cells[base + x - 1].attrs & WIDE != 0 {
+            let b = self.blank();
+            self.cells[base + x - 1] = b;
+            self.cells[base + x] = b;
+        }
+    }
+
+    // Antes de escribir en las `w` celdas desde el índice `i`: si pisamos una mitad de un par ancho,
+    // la otra mitad queda en blanco (no puede quedar una mitad suelta).
+    fn clear_halves(&mut self, i: usize, w: usize) {
+        for k in i..i + w {
+            let a = self.cells[k].attrs;
+            if a & (WIDE | SPACER) == 0 {
+                continue;
+            }
+            let b = self.blank();
+            let x = k % self.cols;
+            if a & WIDE != 0 && x + 1 < self.cols {
+                self.cells[k + 1] = b;
+            }
+            if a & SPACER != 0 && x > 0 && self.cells[k - 1].attrs & WIDE != 0 {
+                self.cells[k - 1] = b;
+            }
+        }
     }
 
     fn save_cursor(&self) -> Saved {
@@ -375,8 +552,13 @@ impl Grid {
     fn reset(&mut self) {
         let (c, r) = (self.cols, self.rows);
         let replies = std::mem::take(&mut self.replies);
+        let (dfg, dbg) = (self.dfg, self.dbg);
         *self = Grid::new(c, r);
         self.replies = replies;
+        self.set_default_colors(dfg, dbg);
+        let d = self.dblank();
+        self.cells.fill(d);
+        self.alt.fill(d);
         self.prev = vec![Cell { ch: '\0', ..BLANK }; c * r];
     }
 
@@ -394,11 +576,13 @@ impl Grid {
                     self.saved_alt = self.save_cursor();
                 }
                 std::mem::swap(&mut self.cells, &mut self.alt);
+                std::mem::swap(&mut self.wraps, &mut self.alt_wraps);
                 self.in_alt = on;
                 (self.top, self.bot) = (0, self.rows - 1);
                 if on {
                     let b = self.blank();
                     self.cells.fill(b); // la alterna siempre empieza limpia
+                    self.wraps.fill(false);
                 } else if m == 1049 {
                     self.restore_cursor(self.saved_alt);
                 }
@@ -411,17 +595,43 @@ impl Grid {
 impl Perform for Grid {
     fn print(&mut self, c: char) {
         self.snap();
-        if self.cx >= self.cols {
+        let mut w = if c.is_ascii() { 1 } else { c.width().unwrap_or(1) };
+        if w == 0 {
+            // shortcut: marcas combinantes, ZWJ y selectores de variación se descartan (no se pegan a la letra anterior); si hace falta, guardarlos aparte.
+            return;
+        }
+        if w == 2 && self.cols < 2 {
+            w = 1;
+        }
+        if self.cx + w > self.cols {
             if self.autowrap {
+                let fila = (self.origin + self.cy) % self.rows;
+                if self.cx < self.cols {
+                    // el ancho no cabe en la última columna: relleno y se pasa a la línea siguiente
+                    let i = fila * self.cols + self.cx;
+                    self.clear_halves(i, 1);
+                    self.cells[i] = Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: SPACER };
+                }
+                self.wraps[fila] = true;
                 self.cx = 0;
                 self.linefeed();
+            } else if w == 2 {
+                return; // shortcut: sin autowrap un ancho en la última columna se pierde
             } else {
                 self.cx = self.cols - 1;
             }
         }
         let fila = (self.origin + self.cy) % self.rows;
-        self.cells[fila * self.cols + self.cx] = Cell { ch: c, fg: self.fg, bg: self.bg, attrs: self.attrs };
-        self.cx += 1;
+        let i = fila * self.cols + self.cx;
+        self.clear_halves(i, w);
+        let (fg, bg) = (self.fg, self.bg);
+        if w == 2 {
+            self.cells[i] = Cell { ch: c, fg, bg, attrs: self.attrs | WIDE };
+            self.cells[i + 1] = Cell { ch: ' ', fg, bg, attrs: SPACER };
+        } else {
+            self.cells[i] = Cell { ch: c, fg, bg, attrs: self.attrs };
+        }
+        self.cx += w;
     }
 
     fn execute(&mut self, byte: u8) {
@@ -505,13 +715,18 @@ impl Perform for Grid {
                         self.clear_row(self.cx.min(cols), cols);
                         let i = (self.cy + 1) * cols;
                         self.cells[i..].fill(b);
+                        self.wraps[(self.cy + 1).min(rows)..].fill(false);
                     }
                     1 => {
                         self.cells[..self.cy * cols].fill(b);
+                        self.wraps[..self.cy].fill(false);
                         self.clear_row(0, (self.cx + 1).min(cols));
                     }
                     3 => self.clear_history(),
-                    _ => self.cells.fill(b), // 2: toda la pantalla
+                    _ => {
+                        self.cells.fill(b); // 2: toda la pantalla
+                        self.wraps.fill(false);
+                    }
                 }
             }
             'K' => match p0 {
@@ -531,8 +746,12 @@ impl Perform for Grid {
             '@' if self.cx < cols => {
                 let n = n(1).min(cols - self.cx);
                 let i = self.cy * cols;
+                self.split_at(i, self.cx);
                 self.cells.copy_within(i + self.cx..i + cols - n, i + self.cx + n);
                 self.clear_row(self.cx, self.cx + n);
+                if self.cells[i + cols - 1].attrs & WIDE != 0 {
+                    self.cells[i + cols - 1] = self.blank(); // se cortó el par por la derecha
+                }
             }
             'X' if self.cx < cols => self.clear_row(self.cx, (self.cx + n(1)).min(cols)),
             'P' => {
@@ -540,8 +759,13 @@ impl Perform for Grid {
                 let n = n(1).min(cols - self.cx.min(cols));
                 let i = self.cy * cols;
                 let cx = self.cx.min(cols);
+                self.split_at(i, cx);
+                self.split_at(i, cx + n);
                 self.cells.copy_within(i + cx + n..i + cols, i + cx);
                 self.clear_row(cols - n, cols);
+                if cx < cols && self.cells[i + cx].attrs & SPACER != 0 {
+                    self.cells[i + cx] = self.blank(); // lo que entró a la izquierda era la mitad derecha de un par
+                }
             }
             'S' => self.scroll_up(self.top, n(1)),
             'T' => self.scroll_down(self.top, n(1)),
@@ -593,10 +817,10 @@ impl Grid {
                 27 => self.attrs &= !INVERSE,
                 30..=37 => self.fg = COLORS[v - 30],
                 90..=97 => self.fg = COLORS[v - 90 + 8],
-                39 => self.fg = FG,
+                39 => self.fg = self.dfg,
                 40..=47 => self.bg = COLORS[v - 40],
                 100..=107 => self.bg = COLORS[v - 100 + 8],
-                49 => self.bg = BG,
+                49 => self.bg = self.dbg,
                 38 | 48 => {
                     // forma con `:` -> todo viene en el mismo grupo; con `;` -> en los siguientes
                     let sub: Vec<usize> = if g[i].len() > 1 {
@@ -629,8 +853,48 @@ impl Grid {
     }
 
     fn sgr_reset(&mut self) {
-        (self.fg, self.bg, self.attrs) = (FG, BG, 0);
+        (self.fg, self.bg, self.attrs) = (self.dfg, self.dbg, 0);
     }
+}
+
+// Parte una línea lógica en filas de `cols` celdas (un ancho que no cabe pasa entero a la fila siguiente).
+// Devuelve dónde quedó el índice `off` (fila dentro de `out`, columna).
+fn split_line(line: &[Cell], off: Option<usize>, cols: usize, blank: Cell, out: &mut Vec<(Vec<Cell>, bool)>) -> Option<(usize, usize)> {
+    let flush = |row: &mut Vec<Cell>, wrap: bool, out: &mut Vec<(Vec<Cell>, bool)>| {
+        row.resize(cols, blank);
+        out.push((std::mem::replace(row, Vec::with_capacity(cols)), wrap));
+    };
+    let mut row: Vec<Cell> = Vec::with_capacity(cols);
+    let mut pos = None;
+    let mut i = 0;
+    while i < line.len() {
+        let wide = line[i].attrs & WIDE != 0 && cols >= 2 && i + 1 < line.len();
+        let w = if wide { 2 } else { 1 };
+        if row.len() + w > cols {
+            if row.len() < cols {
+                row.push(Cell { attrs: SPACER, ..blank }); // relleno: el ancho no cabía
+            }
+            flush(&mut row, true, out);
+        }
+        if off == Some(i) {
+            pos = Some((out.len(), row.len()));
+        }
+        if wide {
+            row.push(line[i]);
+            row.push(line[i + 1]);
+        } else {
+            row.push(Cell { attrs: line[i].attrs & !(WIDE | SPACER), ..line[i] });
+        }
+        i += w;
+    }
+    if off.is_some() && pos.is_none() {
+        if row.len() >= cols {
+            flush(&mut row, true, out);
+        }
+        pos = Some((out.len(), row.len()));
+    }
+    flush(&mut row, false, out);
+    pos
 }
 
 #[cfg(test)]
@@ -776,6 +1040,194 @@ mod tests {
         let mut g = Grid::new(10, 3);
         feed(&mut g, "ab\x1b[6n\x1b[c");
         assert_eq!(g.replies, b"\x1b[1;3R\x1b[?62;22c");
+    }
+
+    #[test]
+    fn ancho_ocupa_dos_celdas() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "a世b");
+        assert_eq!((g.cells[1].ch, g.cells[1].attrs), ('世', WIDE));
+        assert_eq!((g.cells[2].ch, g.cells[2].attrs), (' ', SPACER));
+        assert_eq!((g.cells[3].ch, g.cx), ('b', 4));
+        feed(&mut g, "\u{301}"); // combinante: no ocupa celda
+        assert_eq!(g.cx, 4);
+    }
+
+    #[test]
+    fn ancho_en_ultima_columna_salta() {
+        let mut g = Grid::new(5, 2);
+        feed(&mut g, "abcd世");
+        assert_eq!(row(&g, 0), "abcd");
+        assert_eq!((g.cells[5].ch, g.cells[5].attrs, g.cy, g.cx), ('世', WIDE, 1, 2));
+        assert!(g.wraps[0]);
+    }
+
+    #[test]
+    fn pisar_mitad_borra_la_otra() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "世\x1b[1;2Hx");
+        assert_eq!((g.cells[0].ch, g.cells[0].attrs, g.cells[1].ch), (' ', 0, 'x'));
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "世\x1b[1;1Hx");
+        assert_eq!((g.cells[0].ch, g.cells[1].ch, g.cells[1].attrs), ('x', ' ', 0));
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "世\x1b[1;2H\x1b[X"); // ECH sobre el spacer
+        assert!(g.cells.iter().all(|c| c.attrs == 0));
+    }
+
+    #[test]
+    fn texto_salta_spacer_y_une_wrap() {
+        let mut g = Grid::new(5, 3);
+        feed(&mut g, "ab世cdefgh\r\nij");
+        assert_eq!(g.text_between((0, 0), (2, 4)), "ab世cdefgh\nij");
+        assert_eq!(g.text_between((0, 0), (0, 4)), "ab世c");
+    }
+
+    #[test]
+    fn reflow_angosto_a_ancho() {
+        let mut g = Grid::new(5, 4);
+        feed(&mut g, "abcdefgh");
+        assert_eq!((g.cx, g.cy), (3, 1));
+        g.resize(10, 4);
+        assert_eq!((row(&g, 0).as_str(), row(&g, 1).as_str()), ("abcdefgh", ""));
+        assert_eq!((g.cx, g.cy), (8, 0));
+    }
+
+    #[test]
+    fn reflow_ancho_a_angosto_con_cursor() {
+        let mut g = Grid::new(10, 4);
+        feed(&mut g, "abcdefgh\x1b[1;7H"); // cursor sobre la 'g'
+        g.resize(5, 4);
+        assert_eq!((row(&g, 0).as_str(), row(&g, 1).as_str()), ("abcde", "fgh"));
+        assert_eq!((g.cx, g.cy), (1, 1));
+        assert_eq!(g.cells[g.cy * 5 + g.cx].ch, 'g');
+        g.resize(10, 4);
+        assert_eq!(row(&g, 0), "abcdefgh");
+    }
+
+    #[test]
+    fn reflow_no_parte_anchos() {
+        let mut g = Grid::new(10, 4);
+        feed(&mut g, "abcd世e");
+        g.resize(5, 4);
+        assert_eq!((row(&g, 0).as_str(), g.cells[5].attrs), ("abcd", WIDE));
+        g.resize(10, 4);
+        assert_eq!((g.cells[4].ch, g.cells[5].attrs, g.cells[6].ch), ('世', SPACER, 'e'));
+    }
+
+    #[test]
+    fn reflow_historial() {
+        let mut g = Grid::new(5, 2);
+        feed(&mut g, "abcdefgh\r\nklm\r\nxy");
+        assert_eq!(g.history.len(), 2);
+        g.resize(10, 2);
+        assert_eq!(g.history.len(), 1);
+        let h: String = g.history[0].iter().map(|c| c.ch).collect();
+        assert_eq!(h.trim_end(), "abcdefgh");
+        assert_eq!((row(&g, 0).as_str(), row(&g, 1).as_str(), g.cy), ("klm", "xy", 1));
+    }
+
+    // Texto visible (historial + pantalla) para buscar números sueltos.
+    fn todo(g: &Grid) -> String {
+        let h: Vec<String> = g.history.iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
+        let v: Vec<String> = (0..g.rows).map(|y| row(g, y)).collect();
+        format!("{}\n{}", h.join("\n"), v.join("\n"))
+    }
+
+    // Simula una pasada de arrastre: muchos resize + el redibujo del prompt que hace zsh tras cada SIGWINCH.
+    #[test]
+    fn arrastre_con_redibujo_de_zsh() {
+        let mut g = Grid::new(40, 10);
+        feed(&mut g, "$ seq 1 50\r\n");
+        for i in 1..=50 {
+            feed(&mut g, &format!("{i}\r\n"));
+        }
+        feed(&mut g, "$ ");
+        for w in (20..=40).rev().chain(20..=60) {
+            g.resize(w, 10);
+            feed(&mut g, "\r\x1b[J$ ");
+            let t = todo(&g);
+            for n in 1..=50 {
+                assert!(t.lines().any(|l| l.trim() == n.to_string()), "se perdió {n} con ancho {w}\n{t}");
+            }
+            assert_eq!(row(&g, g.cy), "$", "ancho {w}");
+            assert_eq!(row(&g, g.cy - 1), "50", "ancho {w}: lo impreso debe quedar sobre el prompt");
+        }
+    }
+
+    #[test]
+    fn arrastre_linea_larga() {
+        let mut g = Grid::new(40, 10);
+        feed(&mut g, &format!("$ printf\r\n{}\r\n$ ", "x".repeat(300)));
+        for w in (10..=40).rev().chain(10..=80) {
+            g.resize(w, 10);
+            feed(&mut g, "\r\x1b[J$ ");
+            let xs = todo(&g).chars().filter(|&c| c == 'x').count();
+            assert_eq!(xs, 300, "ancho {w}");
+            assert_eq!(row(&g, g.cy), "$", "ancho {w}");
+        }
+    }
+
+    // zsh de verdad: tras SIGWINCH sube (filas que ocupaba el prompt al ancho ANTERIOR - 1), borra hasta el final y redibuja.
+    fn arrastre_zsh(plen: usize) {
+        let prompt = "p".repeat(plen);
+        let mut g = Grid::new(40, 10);
+        for i in 1..=50 {
+            feed(&mut g, &format!("{i}\r\n"));
+        }
+        feed(&mut g, &prompt);
+        let mut filas = plen.div_ceil(40).max(1);
+        for (w, h) in (20..=40).rev().chain(20..=70).zip((6..=10).rev().chain(6..=12).cycle()) {
+            g.resize(w, h);
+            feed(&mut g, &format!("\r{}\x1b[J{prompt}", "\x1b[A".repeat(filas - 1)));
+            filas = plen.div_ceil(w).max(1);
+            let t = todo(&g);
+            for n in 1..=50 {
+                assert!(t.lines().any(|l| l.trim() == n.to_string()), "plen {plen}: se perdió {n} con {w}x{h}\n{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn arrastre_zsh_prompt_corto() {
+        arrastre_zsh(5);
+    }
+
+    #[test]
+    fn arrastre_zsh_prompt_largo() {
+        for p in [45, 60, 70, 90] {
+            arrastre_zsh(p);
+        }
+    }
+
+    // Achicar la altura manda filas al historial; al agrandar deben volver (el prompt sigue bajo lo impreso).
+    #[test]
+    fn altura_devuelve_historial() {
+        let mut g = Grid::new(20, 10);
+        for i in 1..=30 {
+            feed(&mut g, &format!("{i}\r\n"));
+        }
+        feed(&mut g, "$ ");
+        for h in (4..10).rev().chain(4..=14) {
+            g.resize(20, h);
+            feed(&mut g, "\r\x1b[J$ ");
+            assert_eq!(row(&g, g.cy), "$", "alto {h}");
+            assert_eq!(row(&g, g.cy - 1), "30", "alto {h}: lo impreso debe quedar sobre el prompt");
+            for n in 1..=30 {
+                assert!(todo(&g).lines().any(|l| l == n.to_string()), "se perdió {n} con alto {h}");
+            }
+        }
+        // con 14 filas caben 14: debe verse del 18 al 30 + prompt (nada oculto en el historial teniendo sitio)
+        assert_eq!(row(&g, 0), "18");
+    }
+
+    #[test]
+    fn colores_por_defecto() {
+        let mut g = Grid::new(5, 2);
+        feed(&mut g, "a");
+        g.set_default_colors(0x111111, 0x222222);
+        feed(&mut g, "b\x1b[K");
+        assert_eq!((g.cells[0].fg, g.cells[1].fg, g.cells[1].bg, g.cells[2].bg), (FG, 0x111111, 0x222222, 0x222222));
     }
 
     #[test]

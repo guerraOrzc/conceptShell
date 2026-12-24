@@ -1777,6 +1777,7 @@ dependencies = [
  "fontdue",
  "pollster",
  "portable-pty",
+ "unicode-width",
  "vte",
  "wgpu",
  "winit",
