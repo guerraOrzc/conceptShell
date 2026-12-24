@@ -1,5 +1,5 @@
 use crate::layout::Rect;
-use crate::grid::{Grid, BOLD, COLORS, DIM, INVERSE, SPACER, UNDERLINE, WIDE};
+use crate::grid::{Grid, BOLD, DIM, INVERSE, SPACER, UNDERLINE, WIDE};
 use fontdue::{Font as Fd, FontSettings};
 use std::collections::HashMap;
 
@@ -100,8 +100,8 @@ impl Font {
                 let cell = grid.cell_at(x, y);
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
                 // negrita = variante brillante de los colores 0-7
-                if let (true, Some(i)) = (cell.attrs & BOLD != 0, COLORS[..8].iter().position(|&c| c == fg)) {
-                    fg = COLORS[i + 8];
+                if let (true, Some(i)) = (cell.attrs & BOLD != 0, grid.pal[..8].iter().position(|&c| c == fg)) {
+                    fg = grid.pal[i + 8];
                 }
                 if cell.attrs & DIM != 0 {
                     fg = [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((fg >> s) & 255) + ((bg >> s) & 255)) / 2) << s);
@@ -115,6 +115,9 @@ impl Font {
                 }
                 if es_cursor && grid.focused && grid.blink_on {
                     (fg, bg) = (bg, fg); // el cursor es la celda con colores invertidos
+                }
+                if grid.dim > 0 {
+                    fg = mezcla(fg, bg, grid.dim); // panel sin foco: texto hacia el fondo
                 }
                 let (ox, oy) = (rect.x + self.pad + x * self.cw, rect.y + self.pad + y * self.ch);
                 let celdas = if cell.attrs & WIDE != 0 { 2 } else { 1 };
@@ -494,6 +497,13 @@ mod tests {
     use super::*;
 
     // Regresión: la celda SPACER no debe pintar su fondo encima de la mitad derecha del carácter ancho.
+    #[test]
+    fn mezcla_porcentaje() {
+        assert_eq!(mezcla(0xffffff, 0x000000, 0), 0xffffff);
+        assert_eq!(mezcla(0xffffff, 0x000000, 40), 0x999999);
+        assert_eq!(mezcla(0xff0000, 0x0000ff, 100), 0x0000ff);
+    }
+
     #[test]
     fn ancho_se_dibuja_completo() {
         let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);

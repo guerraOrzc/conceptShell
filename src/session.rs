@@ -55,13 +55,13 @@ impl Session {
         }
     }
 
-    // Título del panel: el que puso el shell, si no la carpeta actual, si no "terminal".
+    // Título del panel: el que puso el shell, si no la carpeta actual, si no "conceptShell".
     pub fn titulo(&self) -> String {
         let g = &self.grid;
         let carpeta = g.cwd.as_deref().map(crate::aipanel::decodificar);
         g.title.as_deref().filter(|t| !t.is_empty())
             .or_else(|| carpeta.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty()))
-            .unwrap_or("terminal")
+            .unwrap_or("conceptShell")
             .to_string()
     }
 

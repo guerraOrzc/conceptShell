@@ -74,9 +74,9 @@ pub struct Cell {
 const BLANK: Cell = Cell { ch: ' ', fg: FG, bg: BG, attrs: 0 };
 
 // Color de la paleta de 256: 16 base + cubo 6x6x6 + 24 grises.
-fn palette256(n: usize) -> u32 {
+fn palette256(n: usize, pal: &[u32; 16]) -> u32 {
     match n {
-        0..=15 => COLORS[n],
+        0..=15 => pal[n],
         16..=231 => {
             let lv = |i: usize| [0u32, 95, 135, 175, 215, 255][i];
             let c = n - 16;
@@ -134,6 +134,8 @@ pub struct Grid {
     pub title_changed: bool,   // main.rs lo apaga al actualizar la ventana
     dfg: u32,                 // colores por defecto (el tema); set_default_colors los cambia
     dbg: u32,
+    pub pal: [u32; 16],       // los 16 colores ANSI (el tema); main.rs los pone desde el config
+    pub dim: u32,             // 0..=100: cuánto se acerca el texto al fondo (panel sin foco); lo fija main.rs en cada frame
 }
 
 impl Grid {
@@ -145,7 +147,7 @@ impl Grid {
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
             app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, seq: 0, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
-            wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG,
+            wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG, pal: COLORS, dim: 0,
             marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
         }
     }
@@ -642,9 +644,9 @@ impl Grid {
     fn reset(&mut self) {
         let (c, r) = (self.cols, self.rows);
         let replies = std::mem::take(&mut self.replies);
-        let (dfg, dbg) = (self.dfg, self.dbg);
+        let (dfg, dbg, pal, dim) = (self.dfg, self.dbg, self.pal, self.dim);
         *self = Grid::new(c, r);
-        self.replies = replies;
+        (self.replies, self.pal, self.dim) = (replies, pal, dim);
         self.set_default_colors(dfg, dbg);
         let d = self.dblank();
         self.cells.fill(d);
@@ -997,11 +999,11 @@ impl Grid {
                 23 => self.attrs &= !ITALIC,
                 24 => self.attrs &= !UNDERLINE,
                 27 => self.attrs &= !INVERSE,
-                30..=37 => self.fg = COLORS[v - 30],
-                90..=97 => self.fg = COLORS[v - 90 + 8],
+                30..=37 => self.fg = self.pal[v - 30],
+                90..=97 => self.fg = self.pal[v - 90 + 8],
                 39 => self.fg = self.dfg,
-                40..=47 => self.bg = COLORS[v - 40],
-                100..=107 => self.bg = COLORS[v - 100 + 8],
+                40..=47 => self.bg = self.pal[v - 40],
+                100..=107 => self.bg = self.pal[v - 100 + 8],
                 49 => self.bg = self.dbg,
                 38 | 48 => {
                     // forma con `:` -> todo viene en el mismo grupo; con `;` -> en los siguientes
@@ -1017,7 +1019,7 @@ impl Grid {
                         s
                     };
                     let color = match sub.as_slice() {
-                        [5, n, ..] => Some(palette256(*n)),
+                        [5, n, ..] => Some(palette256(*n, &self.pal)),
                         [2, rest @ ..] if rest.len() >= 3 => {
                             let c = &rest[rest.len() - 3..]; // con `:` puede venir un id de espacio de color
                             Some((c[0].min(255) as u32) << 16 | (c[1].min(255) as u32) << 8 | c[2].min(255) as u32)
@@ -1275,6 +1277,16 @@ mod tests {
         let mut g = Grid::new(10, 2);
         feed(&mut g, "a\r\nb\r\nc\x1b[3J");
         assert_eq!(g.history.len(), 0);
+    }
+
+    #[test]
+    fn paleta_personalizada() {
+        let mut g = Grid::new(10, 3);
+        g.pal[1] = 0x123456;
+        feed(&mut g, "\x1b[31mA\x1b[38;5;1mB\x1b[0m\x1b[2J\x1bc\x1b[31mC");
+        assert_eq!(g.cells[0].fg, 0x123456); // tras el reset (ESC c) la paleta se conserva
+        feed(&mut g, "\x1b[1;1H\x1b[31mA\x1b[38;5;1mB");
+        assert_eq!((g.cells[0].fg, g.cells[1].fg), (0x123456, 0x123456));
     }
 
     #[test]

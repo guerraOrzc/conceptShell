@@ -152,7 +152,9 @@ impl App {
         let f = &self.ready.as_ref()?.font;
         let (c, r) = celdas(rect.w, rect.h, f.pad, f.cw, f.ch);
         let colors = (self.cfg.foreground.unwrap_or(grid::FG), self.cfg.background.unwrap_or(grid::BG));
-        Some(Session::new(c, r, &self.cfg.shell, colors, cwd, self.proxy.clone()))
+        let mut s = Session::new(c, r, &self.cfg.shell, colors, cwd, self.proxy.clone());
+        s.grid.pal = self.cfg.palette;
+        Some(s)
     }
 
     // El foco cambió (o el panel activo): cursor sólido, título de la ventana y redibujo.
@@ -382,7 +384,7 @@ impl App {
 
 impl ApplicationHandler<()> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let attrs = Window::default_attributes().with_title("terminal").with_inner_size(LogicalSize::new(800, 500));
+        let attrs = Window::default_attributes().with_title("conceptShell").with_inner_size(LogicalSize::new(800, 500));
         let window = Arc::new(el.create_window(attrs).unwrap());
         let gpu = gpu::Gpu::new(window.clone());
         self.scale = window.scale_factor();
@@ -505,7 +507,7 @@ impl ApplicationHandler<()> for App {
                 if size.width == 0 || size.height == 0 { return }
                 r.gpu.resize(size.width, size.height);
                 let t = Instant::now();
-                let (win_focus, foco) = (self.win_focus, self.tabs[self.active].focus);
+                let (win_focus, foco, dim) = (self.win_focus, self.tabs[self.active].focus, self.cfg.dim_inactive);
                 // varios paneles (o barra): los huecos entre ellos se pintan con el fondo
                 if paneles.len() > 1 || self.tab_bar_height > 0 {
                     r.gpu.buf.fill(r.font.bg);
@@ -513,10 +515,12 @@ impl ApplicationHandler<()> for App {
                 for &(id, rect) in &paneles {
                     let Some(s) = self.sessions.get_mut(&id) else { continue };
                     s.grid.focused = win_focus && id == foco; // sin foco: cursor hueco
+                    // varios paneles y ventana activa: el texto de los que no tienen foco se apaga (se redibuja todo cada frame, no hay filas sucias que marcar)
+                    s.grid.dim = if paneles.len() > 1 && win_focus && id != foco { (dim * 100.0).round() as u32 } else { 0 };
                     r.font.draw(&mut r.gpu.buf, size.width as usize, rect, &s.grid);
                 }
                 if self.tab_bar_height > 0 {
-                    let titulos: Vec<String> = self.tabs.iter().map(|t| self.sessions.get(&t.focus).map_or("terminal".into(), |s| s.titulo())).collect();
+                    let titulos: Vec<String> = self.tabs.iter().map(|t| self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo())).collect();
                     let hover = (self.mouse_pos.1 < self.tab_bar_height as f64)
                         .then(|| match tabbar::hit(self.mouse_pos.0, size.width as usize, titulos.len(), r.font.cw) {
                             tabbar::Hit::Tab(i) | tabbar::Hit::Cerrar(i) => Some(i),
@@ -592,7 +596,7 @@ fn main() {
         zoom: None,
         salir: false,
         barra_clic: None,
-        titulo_win: "terminal".into(),
+        titulo_win: "conceptShell".into(),
         mods: ModifiersState::empty(),
         ready: None,
         tecla:None,

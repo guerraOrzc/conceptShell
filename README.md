@@ -33,6 +33,29 @@ Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios; 
     # padding = 8             # margen en px lógicos alrededor de la grilla
     # background = #1e1e1e    # tema: fondo
     # foreground = #d4d4d4    # tema: texto
+    # dim_inactive = 0.4      # 0–1: apaga el texto de los paneles sin foco (0 = desactivado)
+    # color0 = #000000        # … color15: paleta ANSI (0–7 normales, 8–15 brillantes)
+
+Con varios paneles visibles, el texto de los que no tienen foco se mezcla `dim_inactive` hacia su fondo (con un solo panel, o con la ventana sin foco, no cambia nada). Los `color0`…`color15` cambian los 16 colores ANSI; los valores inválidos se ignoran. Solo afectan al texto nuevo (y a procesos nuevos); lo ya dibujado conserva su color. Ejemplo de tema:
+
+    background = #282a36
+    foreground = #f8f8f2
+    color0  = #21222c
+    color1  = #ff5555
+    color2  = #50fa7b
+    color3  = #f1fa8c
+    color4  = #bd93f9
+    color5  = #ff79c6
+    color6  = #8be9fd
+    color7  = #f8f8f2
+    color8  = #6272a4
+    color9  = #ff6e6e
+    color10 = #69ff94
+    color11 = #ffffa5
+    color12 = #d6acff
+    color13 = #ff92df
+    color14 = #a4ffff
+    color15 = #ffffff
 
 Atajos de fuente: Cmd+= / Cmd++ más grande, Cmd+- más pequeña, Cmd+0 tamaño del config (8–48 pt).
 
@@ -74,3 +97,9 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 
       security add-generic-password -s terminal-claude -a api -w
 
+
+## Instalar como app
+
+    scripts/bundle.sh --install
+
+Compila en release, crea `target/conceptShell.app` (con icono y firma ad-hoc) y lo copia a `~/Applications`. Después ábrelo desde Spotlight (`Cmd+Espacio` → "conceptShell") o arrástralo al Dock. Sin `--install` solo genera `target/conceptShell.app`. Si macOS se queja la primera vez: clic derecho → Abrir.

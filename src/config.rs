@@ -8,6 +8,8 @@ pub struct Config {
     pub padding: f32, // margen en px lógicos
     pub background: Option<u32>,
     pub foreground: Option<u32>,
+    pub palette: [u32; 16], // colores ANSI 0-15 (color0 … color15)
+    pub dim_inactive: f32,  // 0..=1: cuánto se apaga el texto de los paneles sin foco (0 = no)
     pub ai_model: String,
     pub ai_effort: String, // low|medium|high|xhigh|max
     pub ai_enabled: bool,
@@ -24,6 +26,8 @@ impl Default for Config {
             padding: 8.0,
             background: None,
             foreground: None,
+            palette: crate::grid::COLORS,
+            dim_inactive: 0.4,
             ai_model: "claude-opus-5-6".into(),
             ai_effort: "low".into(),
             ai_enabled: true,
@@ -58,6 +62,11 @@ pub fn parse(text: &str) -> Config {
             "padding" => v.parse().ok().filter(|s: &f32| *s >= 0.0 && *s <= 200.0).map(|s| c.padding = s).is_some(),
             "background" => color(v).map(|x| c.background = Some(x)).is_some(),
             "foreground" => color(v).map(|x| c.foreground = Some(x)).is_some(),
+            "dim_inactive" => v.parse().ok().filter(|d: &f32| (0.0..=1.0).contains(d)).map(|d| c.dim_inactive = d).is_some(),
+            _ if k.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n < 16) => {
+                let n: usize = k[5..].parse().unwrap();
+                color(v).map(|x| c.palette[n] = x).is_some()
+            }
             "ai_model" => !v.is_empty() && { c.ai_model = v.into(); true },
             "ai_effort" => ["low", "medium", "high", "xhigh", "max"].contains(&v) && { c.ai_effort = v.into(); true },
             "ai_enabled" => v.parse().ok().map(|b| c.ai_enabled = b).is_some(),
@@ -113,6 +122,15 @@ mod tests {
         assert_eq!(c.background, Some(0x102030));
         assert_eq!(c.foreground, None);
         assert_eq!(color("#12345"), None);
+    }
+
+    #[test]
+    fn paleta_y_dim() {
+        let c = parse("color1 = #ff0000\ncolor15 = #010203\ncolor16 = #ffffff\ncolor2 = verde\ndim_inactive = 0.7");
+        assert_eq!((c.palette[1], c.palette[15]), (0xff0000, 0x010203));
+        assert_eq!(c.palette[2], crate::grid::COLORS[2]); // inválido: queda el de por defecto
+        assert_eq!(c.dim_inactive, 0.7);
+        assert_eq!((parse("").dim_inactive, parse("dim_inactive = 2").dim_inactive, parse("dim_inactive = 0").dim_inactive), (0.4, 0.4, 0.0));
     }
 
     #[test]
