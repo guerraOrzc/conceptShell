@@ -1,6 +1,7 @@
 mod ai;
 mod aipanel;
 mod config;
+mod emoji;
 mod gpu;
 mod grid;
 mod input;

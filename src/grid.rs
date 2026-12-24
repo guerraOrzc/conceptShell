@@ -113,6 +113,7 @@ pub struct Grid {
     pub autowrap: bool,       // ?7
     pub cursor_visible: bool, // ?25
     pub focused: bool,        // la ventana tiene el foco (si no: cursor hueco)
+    seq: u8,                  // 1 = justo después de un ZWJ, 2 = tras un indicador regional (ver `emoji_seq`)
     pub blink_on: bool,       // fase del parpadeo del cursor (main.rs lo alterna)
     pub bracketed_paste: bool, // ?2004
     pub replies: Vec<u8>,     // respuestas para el shell (DA, DSR...)
@@ -142,7 +143,7 @@ impl Grid {
             cx: 0, cy: 0, fg: FG, bg: BG, attrs: 0, top: 0, bot: rows - 1,
             saved: (0, 0, FG, BG, 0), saved_alt: (0, 0, FG, BG, 0),
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
-            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
+            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, seq: 0, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG,
             marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
@@ -683,10 +684,55 @@ impl Grid {
     }
 }
 
+impl Grid {
+    // Secuencias de emoji (solo no-ASCII). Devuelve true si `c` ya quedó atendido y no hay que imprimirlo.
+    // shortcut: ZWJ (👨‍👩‍👧), banderas (🇨🇴) y tonos de piel (👍🏽) muestran solo el primer componente: se descartan
+    // los siguientes. Lo correcto es guardar el grapheme cluster completo por celda y que el render lo componga.
+    // También: el FE0F se pierde, así que al copiar sale el carácter base sin él.
+    fn emoji_seq(&mut self, c: char) -> bool {
+        let seq = std::mem::take(&mut self.seq);
+        match c {
+            '\u{200D}' => self.seq = 1,
+            '\u{FE0F}' => {
+                // presentación emoji: un carácter angosto (❤ ☺ ✔) pasa a ocupar 2 celdas
+                let fila = (self.origin + self.cy) % self.rows;
+                if self.cx > 0 && self.cx < self.cols {
+                    let i = fila * self.cols + self.cx;
+                    if self.cells[i - 1].attrs & (WIDE | SPACER) == 0 && crate::emoji::es_emoji(self.cells[i - 1].ch) {
+                        self.clear_halves(i, 1);
+                        self.cells[i - 1].attrs |= WIDE;
+                        self.cells[i] = Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: SPACER };
+                        self.cx += 1;
+                    }
+                }
+                self.seq = seq; // no rompe una secuencia en curso
+            }
+            '\u{1F3FB}'..='\u{1F3FF}' => {}
+            _ if seq == 1 => {}
+            _ if crate::emoji::es_indicador_regional(c) && seq == 2 => {}
+            _ => {
+                if crate::emoji::es_indicador_regional(c) {
+                    self.seq = 2;
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Perform for Grid {
     fn print(&mut self, c: char) {
         self.snap();
-        let mut w = if c.is_ascii() { 1 } else { c.width().unwrap_or(1) };
+        let mut w = 1;
+        if c.is_ascii() {
+            self.seq = 0;
+        } else {
+            if self.emoji_seq(c) {
+                return;
+            }
+            w = if crate::emoji::es_indicador_regional(c) { 2 } else { c.width().unwrap_or(1) };
+        }
         if w == 0 {
             // shortcut: marcas combinantes, ZWJ y selectores de variación se descartan (no se pegan a la letra anterior); si hace falta, guardarlos aparte.
             return;
@@ -1293,6 +1339,25 @@ mod tests {
         assert_eq!((g.cells[3].ch, g.cx), ('b', 4));
         feed(&mut g, "\u{301}"); // combinante: no ocupa celda
         assert_eq!(g.cx, 4);
+    }
+
+    #[test]
+    fn fe0f_ensancha_la_celda_anterior() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "a❤\u{FE0F}b");
+        assert_eq!((g.cells[1].ch, g.cells[1].attrs), ('❤', WIDE));
+        assert_eq!((g.cells[2].ch, g.cells[2].attrs), (' ', SPACER));
+        assert_eq!((g.cells[3].ch, g.cx), ('b', 4));
+        feed(&mut g, "\r🚀\u{FE0F}"); // ya era ancho: no cambia
+        assert_eq!(g.cx, 2);
+    }
+
+    #[test]
+    fn secuencias_muestran_solo_el_primero() {
+        let mut g = Grid::new(20, 2);
+        feed(&mut g, "🇨🇴👍\u{1F3FD}👨\u{200D}👩x");
+        let s: String = g.cells.iter().take(8).filter(|c| c.attrs & SPACER == 0).map(|c| c.ch).collect();
+        assert_eq!(s.trim_end(), "🇨👍👨x");
     }
 
     #[test]

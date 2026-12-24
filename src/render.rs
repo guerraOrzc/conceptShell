@@ -11,11 +11,11 @@ struct Glyph {
     h: usize,
     adv: f32,
     bmp: Vec<u8>,
+    falta: bool, // ninguna fuente la tiene (es la caja hueca)
 }
 
 // Fuentes de respaldo del sistema (símbolos, luego CJK). Las que no existan se saltan.
-// shortcut: Apple Color Emoji es bitmap (sbix) y fontdue no lo rasteriza; los emoji salen monocromos
-// si algún respaldo los tiene, y si no, como una caja hueca. Para emoji a color haría falta otro rasterizador.
+// Los emoji a color no pasan por aquí: los dibuja CoreText (emoji.rs) y quedan en `emojis`.
 const RESPALDO: [(&str, u32); 4] = [
     ("/System/Library/Fonts/Apple Symbols.ttf", 0),
     ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
@@ -33,6 +33,7 @@ pub struct Font {
     pub pad: usize, // margen en píxeles alrededor de la grilla
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
     clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
+    emojis: HashMap<(char, usize), Option<Vec<u8>>>, // RGBA por (emoji, celdas de ancho); None = CoreText no lo tiene
     cache: HashMap<char, Glyph>, // rasterizar es caro: lo hacemos una vez por letra (así también se recuerda qué fuente la sirvió)
 }
 
@@ -46,7 +47,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ascent: 0, pad: 0, bg: crate::grid::BG, clip: None, cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ascent: 0, pad: 0, bg: crate::grid::BG, clip: None, emojis: HashMap::new(), cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -59,6 +60,7 @@ impl Font {
         self.ch = lm.new_line_size.ceil() as usize;
         self.ascent = lm.ascent.round() as i32;
         self.cache.clear();
+        self.emojis.clear();
     }
 
     fn rasterizar(&mut self, c: char) -> Glyph {
@@ -75,12 +77,12 @@ impl Font {
         let found = std::iter::once(&self.font).chain(fallbacks.iter()).find(|f| f.lookup_glyph_index(c) != 0);
         if let Some(f) = found {
             let (m, bmp) = f.rasterize(c, px);
-            return Glyph { xmin: m.xmin, ymin: m.ymin, w: m.width, h: m.height, adv: m.advance_width, bmp };
+            return Glyph { xmin: m.xmin, ymin: m.ymin, w: m.width, h: m.height, adv: m.advance_width, bmp, falta: false };
         }
         // nadie la tiene: caja hueca
         let (w, h) = (self.cw.saturating_sub(2).max(3), (self.ch * 2 / 3).max(3));
         let bmp = (0..w * h).map(|i| if i < w || i >= w * (h - 1) || i % w == 0 || i % w == w - 1 { 255 } else { 0 }).collect();
-        Glyph { xmin: 1, ymin: 0, w, h, adv: self.cw as f32, bmp }
+        Glyph { xmin: 1, ymin: 0, w, h, adv: self.cw as f32, bmp, falta: true }
     }
 
     // Dibuja la grilla dentro de `rect` (en píxeles de `buf`, un píxel = 0x00RRGGBB): el margen va dentro
@@ -127,7 +129,7 @@ impl Font {
                         }
                     }
                 }
-                if cell.ch != ' ' && cell.attrs & SPACER == 0 {
+                if cell.ch != ' ' && cell.attrs & SPACER == 0 && !self.draw_emoji(buf, width, cell.ch, (ox, oy, celdas), bg) {
                     self.draw_glyph(buf, width, cell.ch, (ox, oy, celdas), (fg, bg));
                 }
                 if es_cursor && !grid.focused {
@@ -186,6 +188,28 @@ impl Font {
         }
     }
 
+    // Emoji a color en `celdas` de ancho. Devuelve false si `c` no es emoji o CoreText no lo tiene.
+    // Solo se rasteriza al fallar el caché; lo no-ASCII que ninguna fuente tiene también se intenta aquí.
+    fn draw_emoji(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), bg: u32) -> bool {
+        let (ox, oy, celdas) = pos;
+        if c.is_ascii() || !(crate::emoji::es_emoji(c) && (c as u32 >= 0x1F000 || celdas == 2) || self.falta(c)) {
+            return false;
+        }
+        let (w, h) = (celdas * self.cw, self.ch);
+        let bmp = self.emojis.entry((c, celdas)).or_insert_with(|| crate::emoji::rasterizar(c, w, h));
+        let Some(bmp) = bmp else { return false };
+        blit_rgba(buf, width, self.clip, (ox, oy), (w, h), bmp, bg);
+        true
+    }
+
+    fn falta(&mut self, c: char) -> bool {
+        if !self.cache.contains_key(&c) {
+            let g = self.rasterizar(c);
+            self.cache.insert(c, g);
+        }
+        self.cache[&c].falta
+    }
+
     // `pos` = (x, y, celdas de ancho): un carácter ancho se centra en 2 celdas.
     fn draw_glyph(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), colors: (u32, u32)) {
         let ((ox, oy, celdas), (fg, bg)) = (pos, colors);
@@ -214,6 +238,23 @@ impl Font {
                         acc | (((f * a + b * (255 - a)) / 255) << s)
                     });
                 }
+            }
+        }
+    }
+}
+
+// Pega un bitmap RGBA (alfa premultiplicado) de `size` en `at` sobre el fondo `bg`, sin salirse de `clip` ni del buffer.
+fn blit_rgba(buf: &mut [u32], width: usize, clip: Option<Rect>, at: (usize, usize), size: (usize, usize), rgba: &[u8], bg: u32) {
+    for gy in 0..size.1 {
+        for gx in 0..size.0 {
+            let (x, y) = (at.0 + gx, at.1 + gy);
+            if x >= width || clip.is_some_and(|c| x < c.x || y < c.y || x >= c.x + c.w || y >= c.y + c.h) {
+                continue;
+            }
+            let p = &rgba[(gy * size.0 + gx) * 4..][..4];
+            if let Some(d) = buf.get_mut(y * width + x) {
+                // premultiplicado: salida = color + fondo * (1 - alfa)
+                *d = [(16, 0), (8, 1), (0, 2)].iter().fold(0, |acc, &(s, i)| acc | ((p[i] as u32 + ((bg >> s) & 255) * (255 - p[3] as u32) / 255).min(255) << s));
             }
         }
     }
@@ -498,6 +539,24 @@ mod tests {
             assert!(n > 20, "el rect {r:?} quedó vacío");
             assert_eq!(buf[r.y * w + r.x], f.bg, "el rect se rellena con el fondo");
         }
+    }
+
+    #[test]
+    fn emoji_color_cache_y_clip() {
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        let (w, h, rect) = (200, 100, Rect { x: 20, y: 10, w: 40, h: 30 });
+        let mut buf = vec![0x112233u32; w * h];
+        f.clip = Some(rect);
+        // celda a medias dentro del rect: nada se pinta fuera
+        assert!(f.draw_emoji(&mut buf, w, '🙂', (rect.x + 30, rect.y + 10, 2), 0x112233));
+        assert!(buf.iter().enumerate().all(|(i, &p)| p == 0x112233 || (i % w >= 20 && i % w < 60 && i / w >= 10 && i / w < 40)));
+        assert!(buf.iter().any(|&p| p != 0x112233), "no pintó nada");
+        assert_eq!(f.emojis.len(), 1);
+        assert!(f.draw_emoji(&mut buf, w, '🙂', (rect.x, rect.y, 2), 0x112233));
+        assert_eq!(f.emojis.len(), 1, "segunda vez debe salir del caché");
+        assert!(!f.draw_emoji(&mut buf, w, 'a', (0, 0, 1), 0)); // ASCII nunca entra
+        f.set_px(20.0);
+        assert!(f.emojis.is_empty());
     }
 
     #[test]
