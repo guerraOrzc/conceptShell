@@ -133,6 +133,39 @@ impl Font {
                 }
             }
         }
+        self.draw_blocks(buf, width, grid);
+    }
+
+    // Bloques de comandos: línea de 1px sobre el prompt y barra de 3px en el margen izquierdo (verde = 0, rojo = error, gris = corriendo).
+    fn draw_blocks(&self, buf: &mut [u32], width: usize, grid: &Grid) {
+        let (top, pad) = (grid.abs_line(0), self.pad);
+        let (x1, last) = (pad.saturating_sub(1), grid.last_line());
+        let x0 = x1.saturating_sub(3);
+        let sep = [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((self.bg >> s) & 255) * 7 + 255) / 8) << s);
+        let mut pintar = |y: usize, x: std::ops::Range<usize>, c: u32| {
+            if let Some(px) = buf.get_mut(y * width + x.start.min(width)..y * width + x.end.min(width)) {
+                px.fill(c);
+            }
+        };
+        for b in grid.blocks() {
+            if b.prompt >= top && b.prompt < top + grid.rows && b.prompt > 0 {
+                pintar(pad + (b.prompt - top) * self.ch, pad..width.saturating_sub(pad), sep);
+            }
+            if b.output.is_none() {
+                continue;
+            }
+            let color = match b.end.map(|_| b.exit) {
+                None | Some(None) => 0x6e7681,
+                Some(Some(0)) => 0x2ea043,
+                Some(Some(_)) => 0xd13438,
+            };
+            let (a, z) = (b.prompt.max(top), b.end.unwrap_or(last).min(top + grid.rows - 1));
+            for abs in a..=z {
+                for py in 0..self.ch {
+                    pintar(pad + (abs - top) * self.ch + py, x0..x1, color);
+                }
+            }
+        }
     }
 
     // `pos` = (x, y, celdas de ancho): un carácter ancho se centra en 2 celdas.

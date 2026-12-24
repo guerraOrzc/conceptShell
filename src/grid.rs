@@ -24,6 +24,33 @@ pub const INVERSE: u8 = 16;
 pub const WIDE: u8 = 32;   // carácter ancho (emoji, CJK): ocupa esta celda y la siguiente
 pub const SPACER: u8 = 64; // la celda de la derecha de un carácter ancho (no se dibuja)
 
+// Marcas por fila (OSC 133), un u16: bits bajos = qué marcas hay en la fila; byte alto = código de salida + 1 (0 = sin código).
+const M_A: u16 = 1; // inicio del prompt
+const M_B: u16 = 2; // fin del prompt (empieza lo que escribes)
+const M_C: u16 = 4; // empieza la salida del comando
+const M_D: u16 = 8; // terminó el comando
+const M_D0: u16 = 16; // la D llegó con el cursor en la columna 0 (la fila misma no es salida)
+const OSC_MAX: usize = 1024; // título/cwd más largos que esto se ignoran
+
+// Un bloque = un comando: prompt, lo que se escribió, su salida. Líneas absolutas (las mismas de la selección).
+// shortcut: no guardamos la columna de la B (input_col); nada la usa todavía.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    pub prompt: usize,
+    pub input: Option<usize>,
+    pub output: Option<usize>, // fila de la C (empieza la salida)
+    pub end: Option<usize>,    // última línea del bloque (None = sigue en curso)
+    pub exit: Option<i32>,
+}
+
+// Prompt anterior (< from) / siguiente (> from) en una lista de líneas de prompt ordenada.
+pub fn prompt_before(prompts: &[usize], from: usize) -> Option<usize> {
+    prompts.iter().rev().find(|&&p| p < from).copied()
+}
+pub fn prompt_after(prompts: &[usize], from: usize) -> Option<usize> {
+    prompts.iter().find(|&&p| p > from).copied()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Cell {
     pub ch: char,
@@ -84,6 +111,12 @@ pub struct Grid {
     wraps: Vec<bool>,         // por fila (física, rota con `origin`): terminó por autowrap (la siguiente es su continuación)
     alt_wraps: Vec<bool>,     // lo mismo para la otra pantalla
     hwrap: VecDeque<bool>,    // lo mismo para cada fila del historial
+    marks: Vec<u16>,          // marcas OSC 133 por fila (física, rota con `origin`, como `wraps`)
+    alt_marks: Vec<u16>,
+    hmarks: VecDeque<u16>,    // lo mismo para cada fila del historial
+    pub title: Option<String>, // OSC 0/2
+    pub cwd: Option<String>,   // OSC 7
+    pub title_changed: bool,   // main.rs lo apaga al actualizar la ventana
     dfg: u32,                 // colores por defecto (el tema); set_default_colors los cambia
     dbg: u32,
 }
@@ -98,6 +131,7 @@ impl Grid {
             app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG,
+            marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), title: None, cwd: None, title_changed: false,
         }
     }
 
@@ -107,6 +141,7 @@ impl Grid {
         if self.origin != 0 {
             self.cells.rotate_left(self.origin * self.cols);
             self.wraps.rotate_left(self.origin);
+            self.marks.rotate_left(self.origin);
             self.origin = 0;
         }
     }
@@ -240,6 +275,7 @@ impl Grid {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.hwrap.clear();
+        self.hmarks.clear();
         self.view = 0;
         self.sel = None;
         self.force = true;
@@ -250,6 +286,7 @@ impl Grid {
         let b = self.blank();
         self.cells.fill(b);
         self.wraps.fill(false);
+        self.marks.fill(0);
         (self.cx, self.cy) = (0, 0);
         self.clear_history();
     }
@@ -264,8 +301,10 @@ impl Grid {
         v.extend_from_slice(fila);
         self.history.push_back(v);
         self.hwrap.push_back(self.wraps[y]);
+        self.hmarks.push_back(self.marks[y]);
         if lleno {
             self.hwrap.pop_front();
+            self.hmarks.pop_front(); // los bloques que se caen del tope desaparecen solos
             // los índices absolutos se corren una línea
             if let Some((a, b)) = &mut self.sel {
                 a.0 = a.0.saturating_sub(1);
@@ -320,6 +359,21 @@ impl Grid {
         ((abs, a), (abs, b))
     }
 
+    // Antes del reflow: si estamos en un prompt (hay una A y ninguna C después hasta el cursor), borra desde
+    // la fila del prompt hasta el final, así el redibujo del shell (SIGWINCH) cae en limpio. El cursor no se mueve:
+    // zsh sube por su cuenta hasta el inicio del prompt contando filas desde donde cree que está el cursor.
+    fn clear_prompt(&mut self) {
+        let Some(a) = (0..=self.cy).rev().find(|&y| self.marks[y] & M_A != 0) else { return };
+        if self.marks[a..=self.cy].iter().any(|m| m & M_C != 0) {
+            return; // hay un comando corriendo
+        }
+        let (c, d) = (self.cols, self.dblank());
+        self.cells[a * c..].fill(d);
+        self.wraps[a..].fill(false);
+        self.marks[a + 1..].fill(0);
+        self.marks[a] &= M_A | M_B;
+    }
+
     // Cambia el tamaño. Si el cursor queda fuera, se pierden las filas de ARRIBA
     // (se conservan las de abajo, cerca del cursor) y el cursor las sigue.
     // Si cambia el ancho O el alto en la pantalla principal, se pasa por reflow (así al agrandar el alto
@@ -328,10 +382,12 @@ impl Grid {
         self.norm();
         self.sel = None;
         if !self.in_alt && (cols, rows) != (self.cols, self.rows) {
+            self.clear_prompt();
             self.reflow(cols, rows);
             let d = self.dblank();
             self.alt = vec![d; cols * rows];
             self.alt_wraps = vec![false; rows];
+            self.alt_marks = vec![0; rows];
         } else {
             let shift = (self.cy + 1).saturating_sub(rows);
             let d = self.dblank();
@@ -356,6 +412,9 @@ impl Grid {
             self.alt = copia(&self.alt, old);
             self.wraps = cw(&self.wraps);
             self.alt_wraps = cw(&self.alt_wraps);
+            let cm = |w: &[u16]| (0..rows).map(|y| w.get(y + shift).copied().unwrap_or(0)).collect::<Vec<u16>>();
+            self.marks = cm(&self.marks);
+            self.alt_marks = cm(&self.alt_marks);
             self.cy -= shift;
         }
         self.view = self.view.min(self.history.len());
@@ -383,14 +442,16 @@ impl Grid {
             }
         }
         let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let (mut omarks, mut cmark) = (Vec::<u16>::new(), 0u16); // las marcas viajan con la línea lógica (a su primera fila)
         let (mut cur, mut off, mut cpos) = (Vec::<Cell>::new(), None::<usize>, None);
         for g in 0..=h + last {
-            let (row, wrapped) = if g < h {
-                (&self.history[g][..], self.hwrap[g])
+            let (row, wrapped, mk) = if g < h {
+                (&self.history[g][..], self.hwrap[g], self.hmarks[g])
             } else {
                 let y = g - h;
-                (&self.cells[y * oc..(y + 1) * oc], self.wraps[y])
+                (&self.cells[y * oc..(y + 1) * oc], self.wraps[y], self.marks[y])
             };
+            cmark = merge_marks(cmark, mk);
             let mut n = row.len();
             if !wrapped {
                 while n > 0 && row[n - 1].ch == ' ' && row[n - 1].attrs & (WIDE | SPACER) == 0 {
@@ -412,9 +473,12 @@ impl Grid {
                 if let Some(o) = off {
                     cur.resize(cur.len().max(o), d);
                 }
+                let n0 = out.len();
                 if let Some(p) = split_line(&cur, off, cols, d, &mut out) {
                     cpos = Some(p);
                 }
+                omarks.resize(out.len(), 0);
+                omarks[n0] = std::mem::take(&mut cmark);
                 cur.clear();
                 off = None;
             }
@@ -423,22 +487,28 @@ impl Grid {
         let shift = out.len().saturating_sub(rows).min(ci);
         let mut cells = vec![d; cols * rows];
         let mut wraps = vec![false; rows];
+        let mut marks = vec![0u16; rows];
         let mut hist = VecDeque::new();
         let mut hwrap = VecDeque::new();
+        let mut hmarks = VecDeque::new();
         for (k, (r, w)) in out.into_iter().enumerate() {
             if k < shift {
                 hist.push_back(r);
                 hwrap.push_back(w);
+                hmarks.push_back(omarks[k]);
             } else if k - shift < rows {
                 cells[(k - shift) * cols..(k - shift + 1) * cols].copy_from_slice(&r);
                 wraps[k - shift] = w;
+                marks[k - shift] = omarks[k];
             }
         }
         while hist.len() > HIST_MAX {
             hist.pop_front();
             hwrap.pop_front();
+            hmarks.pop_front();
         }
         (self.history, self.hwrap, self.cells, self.wraps) = (hist, hwrap, cells, wraps);
+        (self.hmarks, self.marks) = (hmarks, marks);
         (self.cols, self.rows) = (cols, rows);
         (self.cx, self.cy) = (cc, ci - shift);
     }
@@ -471,6 +541,7 @@ impl Grid {
             let b = self.blank();
             self.cells[o * c..(o + 1) * c].fill(b);
             self.wraps[o] = false;
+            self.marks[o] = 0;
             self.origin = (o + 1) % self.rows;
             return;
         }
@@ -483,6 +554,8 @@ impl Grid {
         self.cells.copy_within((top + n) * c..(bot + 1) * c, top * c);
         self.wraps.copy_within(top + n..bot + 1, top);
         self.wraps[bot + 1 - n..bot + 1].fill(false);
+        self.marks.copy_within(top + n..bot + 1, top);
+        self.marks[bot + 1 - n..bot + 1].fill(0);
         let b = self.blank();
         self.cells[(bot + 1 - n) * c..(bot + 1) * c].fill(b);
     }
@@ -494,6 +567,8 @@ impl Grid {
         self.cells.copy_within(top * c..(bot + 1 - n) * c, (top + n) * c);
         self.wraps.copy_within(top..bot + 1 - n, top + n);
         self.wraps[top..top + n].fill(false);
+        self.marks.copy_within(top..bot + 1 - n, top + n);
+        self.marks[top..top + n].fill(0);
         let b = self.blank();
         self.cells[top * c..(top + n) * c].fill(b);
     }
@@ -577,12 +652,14 @@ impl Grid {
                 }
                 std::mem::swap(&mut self.cells, &mut self.alt);
                 std::mem::swap(&mut self.wraps, &mut self.alt_wraps);
+                std::mem::swap(&mut self.marks, &mut self.alt_marks);
                 self.in_alt = on;
                 (self.top, self.bot) = (0, self.rows - 1);
                 if on {
                     let b = self.blank();
                     self.cells.fill(b); // la alterna siempre empieza limpia
                     self.wraps.fill(false);
+                    self.marks.fill(0);
                 } else if m == 1049 {
                     self.restore_cursor(self.saved_alt);
                 }
@@ -641,6 +718,45 @@ impl Perform for Grid {
             b'\r' => self.cx = 0,
             0x08 => self.cx = self.cx.min(self.cols - 1).saturating_sub(1), // limpia el wrap pendiente
             b'\t' => self.cx = ((self.cx / 8 + 1) * 8).min(self.cols - 1),
+            _ => {}
+        }
+    }
+
+    // OSC 0/2 título, 7 cwd, 133 marcas de prompt/comando.
+    fn osc_dispatch(&mut self, p: &[&[u8]], _: bool) {
+        let rest = || p[1..].join(&b';');
+        match p.first().copied() {
+            Some(b"0" | b"2") => {
+                if let Some(t) = limpiar(&rest()) {
+                    self.title = Some(t);
+                    self.title_changed = true;
+                }
+            }
+            Some(b"7") => {
+                // file://host/ruta -> /ruta
+                // shortcut: no se decodifican los %XX de la ruta
+                let r = rest();
+                let path = r.strip_prefix(b"file://").map_or(&r[..], |x| x.iter().position(|&b| b == b'/').map_or(&x[..0], |i| &x[i..]));
+                if let Some(t) = limpiar(path) {
+                    self.cwd = Some(t);
+                    self.title_changed = true;
+                }
+            }
+            Some(b"133") if !self.in_alt => {
+                let f = match p.get(1).and_then(|s| s.first()) {
+                    Some(b'A') => M_A,
+                    Some(b'B') => M_B,
+                    Some(b'C') => M_C,
+                    Some(b'D') => M_D | if self.cx == 0 { M_D0 } else { 0 },
+                    _ => return,
+                };
+                let fila = (self.origin + self.cy) % self.rows;
+                self.marks[fila] |= f;
+                if f & M_D != 0 && let Some(e) = p.get(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok()) && e >= 0 {
+                    self.marks[fila] = self.marks[fila] & 0xff | (e.min(254) as u16 + 1) << 8;
+                }
+                self.force = true;
+            }
             _ => {}
         }
     }
@@ -716,16 +832,19 @@ impl Perform for Grid {
                         let i = (self.cy + 1) * cols;
                         self.cells[i..].fill(b);
                         self.wraps[(self.cy + 1).min(rows)..].fill(false);
+                        self.marks[(self.cy + 1).min(rows)..].fill(0);
                     }
                     1 => {
                         self.cells[..self.cy * cols].fill(b);
                         self.wraps[..self.cy].fill(false);
+                        self.marks[..self.cy].fill(0);
                         self.clear_row(0, (self.cx + 1).min(cols));
                     }
                     3 => self.clear_history(),
                     _ => {
                         self.cells.fill(b); // 2: toda la pantalla
                         self.wraps.fill(false);
+                        self.marks.fill(0);
                     }
                 }
             }
@@ -854,6 +973,92 @@ impl Grid {
 
     fn sgr_reset(&mut self) {
         (self.fg, self.bg, self.attrs) = (self.dfg, self.dbg, 0);
+    }
+}
+
+// Texto de un OSC: sin caracteres de control, y se ignora si es demasiado largo.
+fn limpiar(b: &[u8]) -> Option<String> {
+    if b.len() > OSC_MAX {
+        return None;
+    }
+    Some(String::from_utf8_lossy(b).chars().filter(|c| !c.is_control()).collect())
+}
+
+// Une las marcas de dos filas de la misma línea lógica (el código de salida es el del último que lo trae).
+fn merge_marks(a: u16, b: u16) -> u16 {
+    (a | b) & 0xff | if b >> 8 != 0 { b & 0xff00 } else { a & 0xff00 }
+}
+
+impl Grid {
+    // Bloques de comandos de la pantalla principal, de viejo a nuevo (se derivan de las marcas por fila).
+    pub fn blocks(&self) -> Vec<Block> {
+        let mut v: Vec<Block> = Vec::new();
+        if self.in_alt {
+            return v;
+        }
+        let h = self.history.len();
+        for abs in 0..h + self.rows {
+            let m = if abs < h { self.hmarks[abs] } else { self.marks[abs - h] };
+            if m & 0xff == 0 {
+                continue;
+            }
+            if m & M_C != 0 && let Some(b) = v.last_mut().filter(|b| b.output.is_none() && b.end.is_none()) {
+                b.output = Some(abs);
+            }
+            if m & M_D != 0 && let Some(b) = v.last_mut().filter(|b| b.end.is_none()) {
+                b.end = Some(if m & M_D0 != 0 { abs.saturating_sub(1) } else { abs }.max(b.prompt));
+                b.exit = (m >> 8 != 0).then(|| (m >> 8) as i32 - 1);
+            }
+            if m & M_A != 0 {
+                if let Some(b) = v.last_mut().filter(|b| b.end.is_none()) {
+                    b.end = Some(abs.saturating_sub(1).max(b.prompt)); // el anterior nunca avisó su D
+                }
+                v.push(Block { prompt: abs, input: None, output: None, end: None, exit: None });
+            }
+            if m & M_B != 0 && let Some(b) = v.last_mut().filter(|b| b.input.is_none()) {
+                b.input = Some(abs);
+            }
+        }
+        v
+    }
+
+    // Última línea de la pantalla con contenido (para el alto de un bloque en curso).
+    pub fn last_line(&self) -> usize {
+        self.history.len() + self.cy
+    }
+
+    // Líneas absolutas de cada inicio de prompt.
+    pub fn prompts(&self) -> Vec<usize> {
+        self.blocks().iter().map(|b| b.prompt).collect()
+    }
+
+    // Sube/baja la vista al prompt anterior/siguiente al de la fila de arriba, dejándolo arriba del todo.
+    // Pasar del último prompt vuelve a la vista en vivo. true si la vista cambió.
+    pub fn goto_prompt(&mut self, up: bool) -> bool {
+        let (ps, top, h) = (self.prompts(), self.abs_line(0), self.history.len());
+        let to = if up { prompt_before(&ps, top) } else { prompt_after(&ps, top) };
+        if up && to.is_none() {
+            return false;
+        }
+        let nuevo = to.map_or(0, |p| h.saturating_sub(p)); // sin más prompts: en vivo
+        let cambio = nuevo != self.view;
+        self.view = nuevo;
+        self.force |= cambio;
+        cambio
+    }
+
+    // Rango de la salida del bloque que contiene la línea `abs` (None si no hay bloque o no tiene salida).
+    pub fn block_output_at(&self, abs: usize) -> Option<(Pos, Pos)> {
+        let b = self.blocks().into_iter().rev().find(|b| b.prompt <= abs)?;
+        let (o, e) = (b.output?, b.end.unwrap_or(self.last_line()));
+        (abs <= e && o <= e).then_some(((o, 0), (e, usize::MAX)))
+    }
+
+    // Texto de la salida del último bloque terminado.
+    pub fn last_output(&self) -> Option<String> {
+        let b = self.blocks().into_iter().rev().find(|b| b.end.is_some())?;
+        let (o, e) = (b.output?, b.end?);
+        (o <= e).then(|| self.text_between((o, 0), (e, usize::MAX)))
     }
 }
 
@@ -1238,6 +1443,126 @@ mod tests {
         let mut g = Grid::new(5, 2);
         feed(&mut g, "abcde\x08\x08X");
         assert_eq!(row(&g, 0), "abXde");
+    }
+
+    // Un comando completo: prompt, entrada, salida y fin con código.
+    fn cmd(g: &mut Grid, out: &str, exit: i32) {
+        feed(g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07{out}\x1b]133;D;{exit}\x07"));
+    }
+
+    #[test]
+    fn marcas_crean_bloques() {
+        let mut g = Grid::new(20, 10);
+        cmd(&mut g, "hola\r\n", 0);
+        cmd(&mut g, "", 2); // `false`: sin salida
+        feed(&mut g, "\x1b]133;A\x1b\\$ "); // prompt nuevo (terminado con ST)
+        let b = g.blocks();
+        assert_eq!(b.len(), 3);
+        assert_eq!((b[0].prompt, b[0].input, b[0].output, b[0].end, b[0].exit), (0, Some(0), Some(1), Some(1), Some(0)));
+        assert_eq!((b[1].prompt, b[1].output, b[1].end, b[1].exit), (2, Some(3), Some(2), Some(2)));
+        assert_eq!((b[2].prompt, b[2].end, b[2].exit), (3, None, None));
+        assert_eq!(g.block_output_at(1), Some(((1, 0), (1, usize::MAX))));
+        assert_eq!(g.block_output_at(2), None); // sin salida
+        assert_eq!(g.last_output().as_deref(), None); // el último terminado (`false`) no tiene salida
+    }
+
+    #[test]
+    fn bloques_pasan_al_historial() {
+        let mut g = Grid::new(20, 4);
+        cmd(&mut g, "a\r\n", 0);
+        feed(&mut g, "\r\n\r\n\r\n\r\n");
+        cmd(&mut g, "b\r\n", 1);
+        assert!(g.history.len() > 3);
+        let b = g.blocks();
+        assert_eq!((b.len(), b[0].prompt, b[0].exit, b[1].exit), (2, 0, Some(0), Some(1)));
+        assert_eq!(g.last_output().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn tope_de_historial_descarta_bloques() {
+        let mut g = Grid::new(10, 3);
+        cmd(&mut g, "x\r\n", 0);
+        for _ in 0..HIST_MAX + 5 {
+            feed(&mut g, "\n");
+        }
+        assert_eq!(g.history.len(), HIST_MAX);
+        assert!(g.blocks().is_empty());
+        cmd(&mut g, "y\r\n", 3);
+        assert_eq!(g.blocks().iter().map(|b| b.exit).collect::<Vec<_>>(), vec![Some(3)]);
+    }
+
+    #[test]
+    fn borrar_limpia_marcas() {
+        let mut g = Grid::new(10, 3);
+        cmd(&mut g, "x\r\n", 0);
+        feed(&mut g, "\n\n\n\n");
+        g.clear_all();
+        assert!(g.blocks().is_empty());
+        cmd(&mut g, "x\r\n", 0);
+        feed(&mut g, "\x1b[3J");
+        assert!(g.history.is_empty() && g.blocks().len() == 1);
+    }
+
+    #[test]
+    fn reflow_mantiene_marcas() {
+        let mut g = Grid::new(20, 8);
+        feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07aaaaaaaaaabbbbbbbbbbcccc\r\n\x1b]133;C\x07out\r\n\x1b]133;D;7\x07");
+        let antes = g.blocks();
+        assert_eq!((antes[0].output, antes[0].end), (Some(2), Some(2)));
+        g.resize(10, 8); // la línea de prompt ocupa ahora 3 filas
+        let b = g.blocks();
+        assert_eq!((b[0].prompt, b[0].input, b[0].output, b[0].end, b[0].exit), (0, Some(0), Some(3), Some(3), Some(7)));
+        assert_eq!(g.text_between((3, 0), (3, 9)), "out");
+        g.resize(40, 8);
+        let b = g.blocks();
+        assert_eq!((b[0].output, b[0].end), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn titulo_y_cwd() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "\x1b]2;mi\x01 t\x07");
+        assert_eq!(g.title.as_deref(), Some("mi t")); // sin controles
+        assert!(std::mem::take(&mut g.title_changed));
+        feed(&mut g, "\x1b]0;a;b\x07");
+        assert_eq!(g.title.as_deref(), Some("a;b"));
+        feed(&mut g, &format!("\x1b]2;{}\x07", "x".repeat(2000)));
+        assert_eq!(g.title.as_deref(), Some("a;b")); // demasiado largo: se ignora
+        feed(&mut g, "\x1b]7;file://host/Users/yo/dir\x07");
+        assert_eq!(g.cwd.as_deref(), Some("/Users/yo/dir"));
+    }
+
+    #[test]
+    fn resize_en_prompt_borra_desde_el_prompt() {
+        let mut g = Grid::new(20, 8);
+        feed(&mut g, "viejo\r\n\x1b]133;A\x07$ \x1b]133;B\x07un comando largo de verdad");
+        g.resize(10, 8);
+        assert_eq!(row(&g, 0), "viejo");
+        assert!((1..8).all(|y| row(&g, y).is_empty()), "{:?}", todo(&g));
+        assert_eq!(g.blocks()[0].prompt, 1);
+        // corriendo un comando (hay C): no se toca
+        let mut g = Grid::new(20, 8);
+        feed(&mut g, "\x1b]133;A\x07$ x\r\n\x1b]133;C\x07salida");
+        g.resize(10, 8);
+        assert_eq!(row(&g, 1), "salida");
+    }
+
+    #[test]
+    fn prompt_anterior_y_siguiente() {
+        let p = [3, 10, 20];
+        assert_eq!(prompt_before(&p, 10), Some(3));
+        assert_eq!(prompt_before(&p, 3), None);
+        assert_eq!(prompt_after(&p, 10), Some(20));
+        assert_eq!(prompt_after(&p, 20), None);
+        let mut g = Grid::new(10, 3);
+        for _ in 0..4 {
+            cmd(&mut g, "o\r\n", 0);
+            feed(&mut g, "\r\n");
+        }
+        assert!(g.goto_prompt(true));
+        assert!(g.prompts().contains(&g.abs_line(0)));
+        while g.goto_prompt(false) && g.view > 0 {}
+        assert_eq!(g.view, 0);
     }
 }
 

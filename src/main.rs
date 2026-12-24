@@ -101,6 +101,7 @@ impl App {
             total += bytes.len();
             self.parser.advance(&mut self.grid, &bytes);
             self.grid.norm();
+            self.titulo();
             // respuestas a DA/DSR/CPR: van de vuelta al shell
             if !self.grid.replies.is_empty() {
                 if let Some(r) = &mut self.ready {
@@ -125,6 +126,20 @@ impl App {
             }
         }
         dbg(format_args!("pump bytes={total} dur={:?}", t_ev.elapsed()));
+    }
+
+    // Si el shell cambió el título (o el directorio), lo ponemos en la ventana: título, si no carpeta actual, si no "terminal".
+    fn titulo(&mut self) {
+        if !std::mem::take(&mut self.grid.title_changed) {
+            return;
+        }
+        let g = &self.grid;
+        let t = g.title.as_deref().filter(|t| !t.is_empty())
+            .or_else(|| g.cwd.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty()))
+            .unwrap_or("terminal");
+        if let Some(r) = &self.ready {
+            r.window.set_title(t);
+        }
     }
 
     // Cursor visible y el parpadeo vuelve a empezar (al teclear o llegar salida).
@@ -296,8 +311,20 @@ impl App {
             return false;
         }
         if self.mods.super_key() {
+            // Cmd+↑/↓: al prompt anterior/siguiente
+            if let Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) = ev.logical_key {
+                if !self.grid.is_alt() && self.grid.goto_prompt(k == NamedKey::ArrowUp) {
+                    self.redraw();
+                }
+                return !self.grid.is_alt();
+            }
             let Key::Character(c) = &ev.logical_key else { return false };
             match c.to_lowercase().as_str() {
+                "c" if self.mods.shift_key() => {
+                    if let Some(t) = self.grid.last_output() {
+                        input::copiar(&t);
+                    }
+                }
                 "c" => {
                     if let Some(t) = self.grid.selection_text() {
                         input::copiar(&t);
@@ -373,6 +400,14 @@ impl App {
             return;
         }
         let Some(p) = self.pos_abs() else { return };
+        // clic en la barra del bloque (margen izquierdo) o Cmd+clic dentro de él: selecciona su salida
+        let en_barra = self.ready.as_ref().is_some_and(|r| self.mouse.pos.0 < r.font.pad as f64);
+        if (en_barra || self.mods.super_key()) && !self.grid.is_alt() && let Some(sel) = self.grid.block_output_at(p.0) {
+            self.mouse.drag = false;
+            self.grid.set_sel(Some(sel));
+            self.redraw();
+            return;
+        }
         let ahora = Instant::now();
         let seguido = self.mouse.last_click.is_some_and(|t| ahora.duration_since(t) < Duration::from_millis(400));
         self.mouse.clicks = if seguido { self.mouse.clicks % 3 + 1 } else { 1 };

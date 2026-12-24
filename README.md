@@ -35,3 +35,12 @@ Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios; 
     # foreground = #d4d4d4    # tema: texto
 
 Atajos de fuente: Cmd+= / Cmd++ más grande, Cmd+- más pequeña, Cmd+0 tamaño del config (8–48 pt).
+
+## Bloques de comandos
+
+zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivos de siempre y agrega marcas OSC 133). Para desactivarlo: `TERMINAL_NO_INTEGRATION=1`.
+
+- Barra a la izquierda de cada bloque: verde = salió bien, roja = falló, gris = corriendo.
+- `Cmd+↑` / `Cmd+↓`: saltar al prompt anterior / siguiente.
+- Clic en la barra o `Cmd+clic` en un bloque: selecciona su salida.
+- `Cmd+Shift+C`: copia la salida del último comando.
