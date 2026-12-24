@@ -1,0 +1,74 @@
+// Una sesión = todo lo de UN terminal: grilla, parser, pty y su estado (selección, rueda, si el shell terminó).
+use crate::grid::Grid;
+use crate::{input, pty};
+use winit::event_loop::EventLoopProxy;
+
+// Bytes que sacamos del buffer por vuelta dentro de `pump`.
+const CHUNK: usize = 16 * 1024;
+
+pub struct Session {
+    pub grid: Grid,
+    parser: vte::Parser,
+    pty: pty::Pty,
+    pub exited: bool,      // el shell terminó: la próxima tecla cierra el panel
+    pub mouse: input::Mouse, // selección / arrastre / rueda de ESTE terminal
+}
+
+impl Session {
+    // Lanza el shell. Su hilo lector avisa por `proxy` (un solo aviso pendiente a la vez).
+    pub fn new(cols: usize, rows: usize, shell: &str, colors: (u32, u32), proxy: EventLoopProxy<()>) -> Session {
+        let mut grid = Grid::new(cols, rows);
+        grid.set_default_colors(colors.0, colors.1);
+        let pty = pty::Pty::spawn(cols as u16, rows as u16, shell, proxy);
+        Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default() }
+    }
+
+    // Saca y parsea UN trozo (hasta 16 KB) de la salida. Devuelve (bytes parseados, queda más por leer).
+    pub fn pump(&mut self) -> (usize, bool) {
+        let (bytes, exited, queda) = self.pty.take_output(CHUNK);
+        self.parser.advance(&mut self.grid, &bytes);
+        self.grid.norm();
+        // respuestas a DA/DSR/CPR: van de vuelta al shell
+        if !self.grid.replies.is_empty() {
+            self.pty.write(&self.grid.replies);
+            self.grid.replies.clear();
+        }
+        if exited && !self.exited {
+            self.exited = true;
+            self.pty.reap();
+            self.parser.advance(&mut self.grid, "\r\n[proceso terminado — pulsa cualquier tecla para cerrar]".as_bytes());
+            self.grid.norm();
+        }
+        (bytes.len(), queda)
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.pty.write(bytes);
+    }
+
+    // Cambia columnas/filas (grilla y pty) solo si de verdad cambiaron.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if (cols, rows) != (self.grid.cols, self.grid.rows) {
+            self.grid.resize(cols, rows);
+            self.pty.resize(cols as u16, rows as u16);
+        }
+    }
+
+    // Título del panel: el que puso el shell, si no la carpeta actual, si no "terminal".
+    pub fn titulo(&self) -> String {
+        let g = &self.grid;
+        g.title.as_deref().filter(|t| !t.is_empty())
+            .or_else(|| g.cwd.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty()))
+            .unwrap_or("terminal")
+            .to_string()
+    }
+}
+
+impl Drop for Session {
+    // Al cerrar un panel con el shell vivo: lo matamos (si no, solo cerrar el pty lo dejaría colgado).
+    fn drop(&mut self) {
+        if !self.exited {
+            self.pty.kill();
+        }
+    }
+}

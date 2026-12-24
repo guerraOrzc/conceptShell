@@ -6,7 +6,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, Ask, Explain, Quit }
+pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, Ask, Explain, SplitRight, SplitDown, FocusNext, Zoom, ClosePane, Quit, NewTab, CloseTab, NextTab, PrevTab }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind { Action(Act), Cmd }
@@ -18,7 +18,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-const ACCIONES: [(&str, &str, Act); 14] = [
+const ACCIONES: &[(&str, &str, Act)] = &[
     ("Copy", "⌘C", Act::Copy),
     ("Paste", "⌘V", Act::Paste),
     ("Clear", "⌘K", Act::Clear),
@@ -32,6 +32,15 @@ const ACCIONES: [(&str, &str, Act); 14] = [
     ("Open config file", "", Act::Config),
     ("Ask AI…", "⌘I", Act::Ask),
     ("Explain last command", "⌘⇧E", Act::Explain),
+    ("Split right", "⌘D", Act::SplitRight),
+    ("Split down", "⌘⇧D", Act::SplitDown),
+    ("Focus next pane", "⌘⌥←→↑↓", Act::FocusNext),
+    ("Zoom pane", "⌘⇧↩", Act::Zoom),
+    ("Close pane", "", Act::ClosePane),
+    ("New tab", "⌘T", Act::NewTab),
+    ("Close tab", "⌘W", Act::CloseTab),
+    ("Next tab", "⌃⇥", Act::NextTab),
+    ("Previous tab", "⌃⇧⇥", Act::PrevTab),
     ("Quit", "⌘Q", Act::Quit),
 ];
 
@@ -211,8 +220,8 @@ impl App {
         match ev {
             WindowEvent::KeyboardInput { event: k, .. } if !self.palette.open => {
                 let abre = k.state.is_pressed() && self.mods.super_key() && matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("p"));
-                if abre && !self.exited {
-                    let mut rec = comandos_sesion(&self.grid);
+                if abre && !self.sess().exited {
+                    let mut rec = comandos_sesion(self.grid());
                     rec.extend(leer_historial());
                     self.palette.abrir(dedup(rec.into_iter()));
                     self.redraw();
@@ -229,11 +238,11 @@ impl App {
                 }
                 true
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.palette.open => {
                 let Some(r) = &self.ready else { return true };
                 let s = r.window.inner_size();
                 let l = r.font.pal_layout(s.width as usize, s.height as usize, self.palette.filtered.len());
-                let (x, y) = self.mouse.pos;
+                let (x, y) = self.mouse_pos;
                 let (x, y) = (x as usize, y as usize);
                 if x < l.x || x >= l.x + l.w || y < l.y || y >= l.y + l.h {
                     self.cerrar_paleta(); // clic fuera
@@ -245,7 +254,7 @@ impl App {
                 }
                 true
             }
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => self.palette.open, // cerrada: el mouse sigue su camino
             _ => false,
         }
     }
@@ -262,16 +271,16 @@ impl App {
     fn accion(&mut self, el: &ActiveEventLoop, a: Act) {
         match a {
             Act::Copy => {
-                if let Some(t) = self.grid.selection_text() {
+                if let Some(t) = self.grid().selection_text() {
                     crate::input::copiar(&t);
                 }
             }
             Act::Paste => {
-                let b = crate::input::paste_bytes(&crate::input::pegado(), self.grid.bracketed_paste);
+                let b = crate::input::paste_bytes(&crate::input::pegado(), self.grid().bracketed_paste);
                 self.escribir(&b);
             }
             Act::Clear => {
-                self.grid.clear_all();
+                self.sess_mut().grid.clear_all();
                 self.escribir(b"\x0c");
             }
             Act::FontUp | Act::FontDown | Act::FontReset => {
@@ -284,23 +293,37 @@ impl App {
                 self.aplicar_fuente(self.scale);
             }
             Act::PrevPrompt | Act::NextPrompt => {
-                if !self.grid.is_alt() && self.grid.goto_prompt(a == Act::PrevPrompt) {
+                if !self.grid().is_alt() && self.sess_mut().grid.goto_prompt(a == Act::PrevPrompt) {
                     self.redraw();
                 }
             }
             Act::CopyLast => {
-                if let Some(t) = self.grid.last_output() {
+                if let Some(t) = self.grid().last_output() {
                     crate::input::copiar(&t);
                 }
             }
             Act::Blink => {
                 self.cfg.cursor_blink = !self.cfg.cursor_blink;
-                self.grid.blink_on = true;
+                self.reset_blink();
                 self.redraw();
             }
             Act::Config => abrir_config(),
             Act::Ask => self.abrir_ia(crate::ai::AiKind::Command),
             Act::Explain => self.abrir_ia(crate::ai::AiKind::Explain),
+            Act::SplitRight => self.split_focused(crate::layout::Dir::Horizontal),
+            Act::SplitDown => self.split_focused(crate::layout::Dir::Vertical),
+            Act::FocusNext => self.focus_next(),
+            Act::Zoom => self.toggle_zoom(),
+            Act::ClosePane => {
+                self.close_pane(self.foco());
+                if self.salir {
+                    el.exit();
+                }
+            }
+            Act::NewTab => self.new_tab(),
+            Act::CloseTab => self.cerrar_tab(self.active),
+            Act::NextTab => self.tab_rel(1),
+            Act::PrevTab => self.tab_rel(-1),
             Act::Quit => el.exit(),
         }
     }

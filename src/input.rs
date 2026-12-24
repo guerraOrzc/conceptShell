@@ -42,11 +42,9 @@ pub fn pegado() -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// Estado del mouse (lo usa main.rs).
+// Estado del mouse de UN terminal (selección y rueda); la posición del puntero es global y vive en App.
 #[derive(Default)]
 pub struct Mouse {
-    pub pos: (f64, f64),
-    pub drag: bool,
     pub anchor: (usize, usize),
     pub acc: f64, // píxeles de trackpad acumulados
     pub last_click: Option<std::time::Instant>,

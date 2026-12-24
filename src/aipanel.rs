@@ -122,7 +122,7 @@ impl App {
     }
 
     pub fn abrir_ia(&mut self, kind: AiKind) {
-        if self.exited {
+        if self.sess().exited {
             return;
         }
         self.ai_panel = Panel { open: true, kind, ..Default::default() };
@@ -137,7 +137,7 @@ impl App {
 
     fn ia_preguntar(&mut self) {
         self.ai.cancel();
-        let context = contexto(&self.grid, &self.cfg.shell);
+        let context = contexto(self.grid(), &self.cfg.shell);
         let p = &mut self.ai_panel;
         self.ai.ask(AiRequest { kind: p.kind, prompt: p.query.trim().to_string(), context });
         (p.asked, p.editado, p.scroll) = (true, false, 0);
@@ -147,7 +147,7 @@ impl App {
     // Comando al prompt: sin salto de línea (se puede editar) o con él (Cmd+Enter). paste_bytes quita ESC.
     fn ia_insertar(&mut self, cmd: &str, correr: bool) {
         self.cerrar_ia();
-        let mut b = crate::input::paste_bytes(cmd, self.grid.bracketed_paste);
+        let mut b = crate::input::paste_bytes(cmd, self.grid().bracketed_paste);
         if correr {
             b.push(b'\r');
         }
@@ -212,7 +212,7 @@ impl App {
                 self.redraw();
                 true
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if self.ai_panel.open => {
                 let n = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y.signum() as isize,
                     MouseScrollDelta::PixelDelta(p) => -p.y.signum() as isize,
@@ -221,7 +221,7 @@ impl App {
                 self.redraw();
                 true
             }
-            WindowEvent::MouseInput { .. } => true,
+            WindowEvent::MouseInput { .. } => self.ai_panel.open, // cerrado: el mouse sigue su camino
             _ => false,
         }
     }

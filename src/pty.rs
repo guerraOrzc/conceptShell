@@ -33,7 +33,7 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     shared: Arc<Shared>,
-    child: Box<dyn Child + Send + Sync>, // handle del hijo: lo esperamos con `wait` para no dejar zombi
+    child: Option<Box<dyn Child + Send + Sync>>, // handle del hijo: lo esperamos con `wait` para no dejar zombi (None = ya recogido)
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -83,6 +83,14 @@ fn shell_command(shell: &str) -> CommandBuilder {
     cmd
 }
 
+// Mata al hijo y lo espera en un hilo propio (así no queda zombi ni se bloquea la UI).
+fn matar_y_recoger(mut c: Box<dyn Child + Send + Sync>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = c.kill();
+        let _ = c.wait();
+    })
+}
+
 impl Pty {
     // Lanza el shell. Los bytes que salgan de él se mandan a la ventana por `proxy`.
     pub fn spawn(cols: u16, rows: u16, shell: &str, proxy: EventLoopProxy<()>) -> Pty {
@@ -110,7 +118,7 @@ impl Pty {
             sh.exited.store(true, Ordering::SeqCst);
             let _ = proxy.send_event(());
         });
-        Pty { master: pair.master, writer, shared, child }
+        Pty { master: pair.master, writer, shared, child: Some(child) }
     }
 
     // Saca hasta `max` bytes y dice (shell terminó Y no queda nada), más si quedó algo pendiente.
@@ -126,7 +134,16 @@ impl Pty {
 
     // Recoge al hijo para que no quede zombi.
     pub fn reap(&mut self) {
-        let _ = self.child.wait();
+        if let Some(mut c) = self.child.take() {
+            let _ = c.wait();
+        }
+    }
+
+    // Mata al hijo (al cerrar un panel con el shell vivo) y lo recoge en un hilo aparte: la ventana no espera.
+    pub fn kill(&mut self) {
+        if let Some(c) = self.child.take() {
+            matar_y_recoger(c);
+        }
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -141,6 +158,22 @@ impl Pty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matar_y_recoger_no_deja_zombi() {
+        let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+        let mut cmd = CommandBuilder::new("sleep");
+        cmd.arg("30");
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let pid = child.process_id().unwrap().to_string();
+        let vivo = |p: &str| std::process::Command::new("kill").args(["-0", p]).stderr(std::process::Stdio::null()).status().unwrap().success();
+        assert!(vivo(&pid));
+        let t = std::time::Instant::now();
+        matar_y_recoger(child).join().unwrap();
+        // kill -0 también acierta con un zombi: si falla, el hijo ya se recogió
+        assert!(!vivo(&pid));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn solo_el_primer_push_avisa() {

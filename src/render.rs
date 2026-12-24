@@ -1,3 +1,4 @@
+use crate::layout::Rect;
 use crate::grid::{Grid, BOLD, COLORS, DIM, INVERSE, SPACER, UNDERLINE, WIDE};
 use fontdue::{Font as Fd, FontSettings};
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ pub struct Font {
     ascent: i32,
     pub pad: usize, // margen en píxeles alrededor de la grilla
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
+    clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
     cache: HashMap<char, Glyph>, // rasterizar es caro: lo hacemos una vez por letra (así también se recuerda qué fuente la sirvió)
 }
 
@@ -44,7 +46,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ascent: 0, pad: 0, bg: crate::grid::BG, cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ascent: 0, pad: 0, bg: crate::grid::BG, clip: None, cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -81,9 +83,16 @@ impl Font {
         Glyph { xmin: 1, ymin: 0, w, h, adv: self.cw as f32, bmp }
     }
 
-    // Dibuja toda la grilla en `buf` (un píxel = 0x00RRGGBB).
-    pub fn draw(&mut self, buf: &mut [u32], width: usize, grid: &Grid) {
-        buf.fill(self.bg);
+    // Dibuja la grilla dentro de `rect` (en píxeles de `buf`, un píxel = 0x00RRGGBB): el margen va dentro
+    // del rect y nada se escribe fuera de él.
+    pub fn draw(&mut self, buf: &mut [u32], width: usize, rect: Rect, grid: &Grid) {
+        let (rx1, ry1) = (rect.x + rect.w, rect.y + rect.h);
+        for row in buf.chunks_mut(width).skip(rect.y).take(rect.h) {
+            if let Some(px) = row.get_mut(rect.x..rx1.min(width)) {
+                px.fill(self.bg);
+            }
+        }
+        self.clip = Some(rect);
         for y in 0..grid.rows {
             for x in 0..grid.cols {
                 let cell = grid.cell_at(x, y);
@@ -105,8 +114,11 @@ impl Font {
                 if es_cursor && grid.focused && grid.blink_on {
                     (fg, bg) = (bg, fg); // el cursor es la celda con colores invertidos
                 }
-                let (ox, oy) = (self.pad + x * self.cw, self.pad + y * self.ch);
+                let (ox, oy) = (rect.x + self.pad + x * self.cw, rect.y + self.pad + y * self.ch);
                 let celdas = if cell.attrs & WIDE != 0 { 2 } else { 1 };
+                if ox + celdas * self.cw > rx1 || oy + self.ch > ry1 {
+                    continue; // la celda no cabe en el rect (la grilla aún no se ajustó): no se dibuja
+                }
                 // la celda ancha pinta el fondo de sus 2 celdas; la SPACER no pinta nada (taparía la mitad derecha)
                 if cell.attrs & SPACER == 0 {
                     for row in buf.chunks_mut(width).skip(oy).take(self.ch) {
@@ -133,23 +145,29 @@ impl Font {
                 }
             }
         }
-        self.draw_blocks(buf, width, grid);
+        self.draw_blocks(buf, width, rect, grid);
+        self.clip = None;
     }
 
     // Bloques de comandos: línea de 1px sobre el prompt y barra de 3px en el margen izquierdo (verde = 0, rojo = error, gris = corriendo).
-    fn draw_blocks(&self, buf: &mut [u32], width: usize, grid: &Grid) {
+    fn draw_blocks(&self, buf: &mut [u32], width: usize, rect: Rect, grid: &Grid) {
         let (top, pad) = (grid.abs_line(0), self.pad);
-        let (x1, last) = (pad.saturating_sub(1), grid.last_line());
-        let x0 = x1.saturating_sub(3);
+        let (rx1, ry1) = (rect.x + rect.w, rect.y + rect.h);
+        let (x1, last) = (rect.x + pad.saturating_sub(1), grid.last_line());
+        let x0 = x1.saturating_sub(3).max(rect.x);
         let sep = [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((self.bg >> s) & 255) * 7 + 255) / 8) << s);
         let mut pintar = |y: usize, x: std::ops::Range<usize>, c: u32| {
-            if let Some(px) = buf.get_mut(y * width + x.start.min(width)..y * width + x.end.min(width)) {
+            let (a, z) = (x.start.min(rx1).min(width), x.end.min(rx1).min(width));
+            if y >= ry1 || y < rect.y {
+                return;
+            }
+            if let Some(px) = buf.get_mut(y * width + a..y * width + z) {
                 px.fill(c);
             }
         };
         for b in grid.blocks() {
             if b.prompt >= top && b.prompt < top + grid.rows && b.prompt > 0 {
-                pintar(pad + (b.prompt - top) * self.ch, pad..width.saturating_sub(pad), sep);
+                pintar(rect.y + pad + (b.prompt - top) * self.ch, rect.x + pad..(rx1.saturating_sub(pad)), sep);
             }
             if b.output.is_none() {
                 continue;
@@ -162,7 +180,7 @@ impl Font {
             let (a, z) = (b.prompt.max(top), b.end.unwrap_or(last).min(top + grid.rows - 1));
             for abs in a..=z {
                 for py in 0..self.ch {
-                    pintar(pad + (abs - top) * self.ch + py, x0..x1, color);
+                    pintar(rect.y + pad + (abs - top) * self.ch + py, x0..x1, color);
                 }
             }
         }
@@ -178,10 +196,14 @@ impl Font {
         let m = &self.cache[&c];
         let ox = if celdas > 1 { ox as i32 + ((celdas * self.cw) as f32 - m.adv).max(0.0) as i32 / 2 } else { ox as i32 };
         let top = oy as i32 + self.ascent - m.ymin - m.h as i32;
+        let clip = self.clip;
         for gy in 0..m.h {
             for gx in 0..m.w {
                 let (x, y) = (ox + m.xmin + gx as i32, top + gy as i32);
                 if x < 0 || y < 0 || x as usize >= width {
+                    continue;
+                }
+                if clip.is_some_and(|c| (x as usize) < c.x || (y as usize) < c.y || x as usize >= c.x + c.w || y as usize >= c.y + c.h) {
                     continue;
                 }
                 let a = m.bmp[gy * m.w + gx] as u32;
@@ -381,6 +403,51 @@ impl Font {
     }
 }
 
+// Barra de pestañas (franja 0..alto arriba): una pestaña por título, la activa resaltada, "×" en la activa o bajo el mouse.
+impl Font {
+    pub fn draw_tabbar(&mut self, buf: &mut [u32], width: usize, alto: usize, titulos: &[String], activa: usize, hover: Option<usize>) {
+        use unicode_width::UnicodeWidthChar;
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
+        let polo = if claro { 0 } else { 0xffffff };
+        let (fondo_act, borde, txt, tenue) = (mezcla(self.bg, polo, 12), mezcla(self.bg, polo, 20), mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50));
+        fn rect(buf: &mut [u32], width: usize, x: usize, y: usize, w: usize, h: usize, c: u32) {
+            for row in buf.chunks_mut(width).skip(y).take(h) {
+                if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
+                    px.fill(c);
+                }
+            }
+        }
+        let n = titulos.len();
+        let tw = crate::tabbar::ancho_tab(width, n, self.cw);
+        let ty = alto.saturating_sub(self.ch) / 2;
+        for (i, t) in titulos.iter().enumerate() {
+            let x = i * tw;
+            let (fondo, fg) = if i == activa { (fondo_act, txt) } else { (self.bg, tenue) };
+            rect(buf, width, x, 0, tw, alto, fondo);
+            if i > 0 {
+                rect(buf, width, x, 0, 1, alto, borde); // separador entre pestañas
+            }
+            let max = (tw / self.cw).saturating_sub(crate::tabbar::CERRAR + 1);
+            let mut cx = x + self.cw;
+            for c in crate::tabbar::truncar(t, max).chars() {
+                let w = c.width().unwrap_or(0);
+                if w > 0 {
+                    self.draw_glyph(buf, width, c, (cx, ty, w), (fg, fondo));
+                    cx += w * self.cw;
+                }
+            }
+            if i == activa || hover == Some(i) {
+                let ex = x + tw - crate::tabbar::CERRAR * self.cw;
+                self.draw_glyph(buf, width, '×', (ex, ty, 1), (fg, fondo));
+            }
+        }
+        let alto_borde = alto.saturating_sub(1);
+        for row in buf.chunks_mut(width).skip(alto_borde).take(1) {
+            row.fill(borde); // línea inferior de la barra
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,10 +462,42 @@ mod tests {
         g.norm();
         let w = (f.cw * 4 + 2 * f.pad).max(1);
         let mut buf = vec![0u32; w * (f.ch + 2 * f.pad)];
-        f.draw(&mut buf, w, &g);
+        f.draw(&mut buf, w, Rect { x: 0, y: 0, w, h: f.ch + 2 * f.pad }, &g);
         let der = f.pad + f.cw + f.cw / 2; // columna dentro de la celda SPACER
         let hay = buf.chunks(w).any(|r| r[der..f.pad + 2 * f.cw].iter().any(|&px| px != f.bg));
         assert!(hay, "la mitad derecha del carácter ancho quedó tapada");
+    }
+
+    // Dos grillas en dos rects de un mismo buffer: nada se pinta fuera de su rect (aunque la grilla sea más grande que el rect).
+    #[test]
+    fn dibuja_solo_dentro_de_su_rect() {
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        f.pad = 6;
+        let (w, h) = (f.cw * 24, f.ch * 6);
+        const NADA: u32 = 0x00ab_cdef;
+        let (r1, r2) = (Rect { x: 10, y: 8, w: f.cw * 10, h: f.ch * 3 }, Rect { x: f.cw * 12, y: f.ch * 2, w: f.cw * 11, h: f.ch * 3 + 9 });
+        let mut buf = vec![NADA; w * h];
+        let mut p = vte::Parser::new();
+        for (r, txt) in [(r1, "日本語 abcdefghijklmnop\r\nsegunda línea\r\n\x1b[7mXXXX\x1b[0m"), (r2, "#### ####\r\n######## ####")] {
+            // la grilla tiene el doble de columnas que caben: lo que sobra debe recortarse
+            let mut g = Grid::new(2 * r.w / f.cw, 6);
+            p.advance(&mut g, txt.as_bytes());
+            g.norm();
+            f.draw(&mut buf, w, r, &g);
+        }
+        let dentro = |r: Rect, x: usize, y: usize| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        for y in 0..h {
+            for x in 0..w {
+                if !dentro(r1, x, y) && !dentro(r2, x, y) {
+                    assert_eq!(buf[y * w + x], NADA, "pixel fuera de los rects en ({x},{y})");
+                }
+            }
+        }
+        for r in [r1, r2] {
+            let n = (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).filter(|&(x, y)| buf[y * w + x] != f.bg).count();
+            assert!(n > 20, "el rect {r:?} quedó vacío");
+            assert_eq!(buf[r.y * w + r.x], f.bg, "el rect se rellena con el fondo");
+        }
     }
 
     #[test]
@@ -420,6 +519,27 @@ mod tests {
             p.snap = AiState { status: AiStatus::NoKey, text: String::new(), command: Some("ls -la".into()) };
             f.draw_ai(&mut buf, w, h, &mut p);
             assert!(buf.iter().any(|&px| px != f.bg) || w < 300);
+        }
+    }
+}
+
+impl Font {
+    // Línea de 1 px centrada en el hueco de cada divisor; el que está bajo el mouse (o arrastrándose) se resalta.
+    pub fn draw_dividers(&self, buf: &mut [u32], width: usize, divs: &[(Vec<bool>, crate::layout::Dir, Rect)], hot: Option<&[bool]>) {
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
+        let polo = if claro { 0 } else { 0xffffff };
+        for (ruta, dir, g) in divs {
+            let es_hot = hot == Some(ruta.as_slice());
+            let (color, grosor) = if es_hot { (if claro { 0x0969da } else { 0x58a6ff }, 2) } else { (mezcla(self.bg, polo, 18), 1) };
+            let l = match dir {
+                crate::layout::Dir::Horizontal => Rect { x: g.x + g.w.saturating_sub(grosor) / 2, w: grosor.min(g.w), ..*g },
+                crate::layout::Dir::Vertical => Rect { y: g.y + g.h.saturating_sub(grosor) / 2, h: grosor.min(g.h), ..*g },
+            };
+            for row in buf.chunks_mut(width).skip(l.y).take(l.h) {
+                if let Some(px) = row.get_mut(l.x..(l.x + l.w).min(width)) {
+                    px.fill(color);
+                }
+            }
         }
     }
 }

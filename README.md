@@ -45,10 +45,24 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 - Clic en la barra o `Cmd+clic` en un bloque: selecciona su salida.
 - `Cmd+Shift+C`: copia la salida del último comando.
 
+## Pestañas
+
+- `Cmd+T`: pestaña nueva · `Cmd+W`: cierra el panel con foco (la pestaña si era el único; la app si era la última).
+- `Cmd+1…8`: ir a la pestaña N · `Cmd+9`: la última · `Cmd+Shift+]` / `Cmd+Shift+[` o `Ctrl+Tab` / `Ctrl+Shift+Tab`: siguiente / anterior.
+- La barra aparece con 2+ pestañas. Clic: selecciona · `×`: cierra · clic central: cierra · doble clic en el hueco: pestaña nueva.
+- Las pestañas nuevas abren en tu carpeta de inicio (todavía no heredan la carpeta actual).
+
 ## Edición y paleta
 
 - `Cmd+←/→`: inicio/fin de línea · `Option+←/→`: palabra · `Cmd+Backspace`: borrar hasta el inicio · clic en el comando: mueve el cursor ahí.
 - `Cmd+P`: paleta (acciones, comandos de la sesión y `~/.zsh_history`). `Enter` escribe el comando sin correrlo, `Cmd+Enter` lo corre, `Esc` cierra.
+
+## Divisiones
+
+- `Cmd+D`: dividir a la derecha · `Cmd+Shift+D`: dividir abajo (el panel nuevo toma el foco y abre un shell).
+- `Cmd+Option+←/→/↑/↓`: mover el foco al panel vecino · `Cmd+Shift+Enter`: ampliar / restaurar el panel con foco.
+- Arrastra la línea entre paneles con el mouse para cambiar su tamaño (se resalta al pasar el mouse).
+- Paleta (`Cmd+P`): "Split right", "Split down", "Focus next pane", "Zoom pane", "Close pane".
 
 ## IA
 
