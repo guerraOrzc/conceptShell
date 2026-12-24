@@ -61,7 +61,15 @@ fn mod_param(mods: ModifiersState) -> u8 {
 // Núcleo puro (testeable): no necesita un KeyEvent real.
 fn map_key(key: &Key, text: Option<&str>, base: Option<char>, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
     if mods.super_key() {
-        return None; // Cmd lo manejará otro sprint
+        // Cmd+flechas/borrar = edición de línea de zsh (Ctrl+A/E/U/K); el resto de Cmd lo ve `atajo`
+        let solo = mods == ModifiersState::SUPER;
+        return match key {
+            Key::Named(NamedKey::ArrowLeft) if solo => Some(vec![0x01]),
+            Key::Named(NamedKey::ArrowRight) if solo => Some(vec![0x05]),
+            Key::Named(NamedKey::Backspace) if solo => Some(vec![0x15]),
+            Key::Named(NamedKey::Delete) if solo => Some(vec![0x0b]),
+            _ => None,
+        };
     }
     let m = mod_param(mods);
     // Tecla con letra final: ESC [ 1 ; m X (o ESC O X sin modificadores si app_cursor)
@@ -91,6 +99,9 @@ fn map_key(key: &Key, text: Option<&str>, base: Option<char>, mods: ModifiersSta
             NamedKey::Escape => vec![0x1b],
             NamedKey::ArrowUp => cursor('A'),
             NamedKey::ArrowDown => cursor('B'),
+            NamedKey::ArrowLeft if mods == ModifiersState::ALT => b"\x1bb".to_vec(), // palabra a la izquierda
+            NamedKey::ArrowRight if mods == ModifiersState::ALT => b"\x1bf".to_vec(),
+            NamedKey::Delete if mods == ModifiersState::ALT => b"\x1bd".to_vec(),
             NamedKey::ArrowRight => cursor('C'),
             NamedKey::ArrowLeft => cursor('D'),
             NamedKey::Home => cursor('H'),
@@ -193,5 +204,25 @@ mod tests {
         // macOS manda "∫" en logical_key; la base es 'b'
         let r = map_key(&ch("∫"), Some("∫"), Some('b'), ModifiersState::ALT, false);
         assert_eq!(r, Some(vec![0x1b, b'b']));
+    }
+    #[test]
+    fn cmd_edicion_de_linea() {
+        let c = ModifiersState::SUPER;
+        assert_eq!(k(Key::Named(NamedKey::ArrowLeft), c, false), Some(vec![0x01]));
+        assert_eq!(k(Key::Named(NamedKey::ArrowRight), c, true), Some(vec![0x05]));
+        assert_eq!(k(Key::Named(NamedKey::Backspace), c, false), Some(vec![0x15]));
+        assert_eq!(k(Key::Named(NamedKey::Delete), c, false), Some(vec![0x0b]));
+        assert_eq!(k(Key::Named(NamedKey::ArrowUp), c, false), None);
+        assert_eq!(k(Key::Named(NamedKey::ArrowLeft), c | ModifiersState::SHIFT, false), None);
+    }
+    #[test]
+    fn option_palabras() {
+        let a = ModifiersState::ALT;
+        assert_eq!(k(Key::Named(NamedKey::ArrowLeft), a, false), Some(b"\x1bb".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::ArrowRight), a, true), Some(b"\x1bf".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::Delete), a, false), Some(b"\x1bd".to_vec()));
+        assert_eq!(k(Key::Named(NamedKey::Backspace), a, false), Some(vec![0x1b, 0x7f]));
+        // con otro modificador sigue la secuencia xterm
+        assert_eq!(k(Key::Named(NamedKey::ArrowLeft), a | ModifiersState::SHIFT, false), Some(b"\x1b[1;4D".to_vec()));
     }
 }

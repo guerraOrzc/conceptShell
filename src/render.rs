@@ -197,6 +197,105 @@ impl Font {
     }
 }
 
+// Rectángulo de la paleta (px) y de sus filas; lo usan el dibujo y el clic.
+pub struct PalLayout {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub rh: usize,      // alto de cada fila
+    pub items_y: usize, // donde empieza la primera fila de resultados
+    pub vis: usize,     // filas visibles
+}
+
+fn mezcla(a: u32, b: u32, t: u32) -> u32 {
+    [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((a >> s) & 255) * (100 - t) + ((b >> s) & 255) * t) / 100) << s)
+}
+
+impl Font {
+    pub fn pal_layout(&self, w: usize, h: usize, n: usize) -> PalLayout {
+        let bw = (w * 6 / 10).max(self.cw * 30).min(w);
+        let (rh, y) = (self.ch + 6, h / 10);
+        let qh = rh + 6;
+        let vis = n.clamp(1, crate::palette::MAX_VIS).min(h.saturating_sub(y + qh) / rh).max(1);
+        PalLayout { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + 4, rh, items_y: y + qh, vis }
+    }
+
+    // Recuadro centrado arriba: consulta con cursor, resultados con coincidencias resaltadas y atajo a la derecha.
+    pub fn draw_palette(&mut self, buf: &mut [u32], width: usize, height: usize, p: &crate::palette::Palette) {
+        let l = self.pal_layout(width, height, p.filtered.len());
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275; // tema claro
+        let polo = if claro { 0 } else { 0xffffff };
+        let (caja, borde, sel) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35), mezcla(self.bg, polo, 20));
+        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), if claro { 0x0969da } else { 0x58a6ff });
+        let mut rect = |x: usize, y: usize, w: usize, h: usize, c: u32| {
+            for row in buf.chunks_mut(width).skip(y).take(h) {
+                if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
+                    px.fill(c);
+                }
+            }
+        };
+        rect(l.x, l.y, l.w, l.h, borde);
+        rect(l.x + 1, l.y + 1, l.w - 2, l.h - 2, caja);
+        let cols = (l.w.saturating_sub(24)) / self.cw;
+        // consulta
+        let ty = l.y + 3 + 3;
+        let q: Vec<char> = p.query.chars().collect();
+        let q = &q[q.len().saturating_sub(cols.saturating_sub(3))..];
+        let (mut x, tx) = (l.x + 12, l.x + 12);
+        for &c in q {
+            self.draw_glyph(buf, width, c, (x, ty, 1), (txt, caja));
+            x += self.cw;
+        }
+        if q.is_empty() {
+            for (i, c) in "Type to search commands…".chars().enumerate() {
+                self.draw_glyph(buf, width, c, (tx + i * self.cw, ty, 1), (tenue, caja));
+            }
+        }
+        for row in buf.chunks_mut(width).skip(ty).take(self.ch) {
+            if let Some(px) = row.get_mut(x.min(width)..(x + 2).min(width)) {
+                px.fill(txt); // cursor
+            }
+        }
+        for row in buf.chunks_mut(width).skip(l.items_y - 3).take(1) {
+            if let Some(px) = row.get_mut((l.x + 1).min(width)..(l.x + l.w - 1).min(width)) {
+                px.fill(borde);
+            }
+        }
+        // resultados
+        if p.filtered.is_empty() {
+            for (i, c) in "No matches".chars().enumerate() {
+                self.draw_glyph(buf, width, c, (tx + i * self.cw, l.items_y + 3, 1), (tenue, caja));
+            }
+        }
+        for (fila, i) in (p.scroll..p.filtered.len()).take(l.vis).enumerate() {
+            let y = l.items_y + fila * l.rh;
+            let bg = if i == p.selected { sel } else { caja };
+            if i == p.selected {
+                let mut r2 = |x: usize, w: usize| {
+                    for row in buf.chunks_mut(width).skip(y).take(l.rh) {
+                        if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
+                            px.fill(bg);
+                        }
+                    }
+                };
+                r2(l.x + 1, l.w - 2);
+            }
+            let it = p.item(i);
+            let hint: Vec<char> = it.hint.chars().collect();
+            let max = ((l.w.saturating_sub(24)) / self.cw).saturating_sub(hint.len() + 1);
+            for (k, c) in it.label.chars().take(max).enumerate() {
+                let fg = if p.filtered[i].1.contains(&k) { acento } else { txt };
+                self.draw_glyph(buf, width, c, (tx + k * self.cw, y + 3, 1), (fg, bg));
+            }
+            let hx = l.x + l.w - 12 - hint.len() * self.cw;
+            for (k, &c) in hint.iter().enumerate() {
+                self.draw_glyph(buf, width, c, (hx + k * self.cw, y + 3, 1), (tenue, bg));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

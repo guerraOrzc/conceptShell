@@ -2,6 +2,7 @@ mod config;
 mod gpu;
 mod grid;
 mod input;
+mod palette;
 mod pty;
 mod render;
 
@@ -53,6 +54,7 @@ struct App {
     mouse: input::Mouse,
     size: f32,  // tamaño de fuente actual en pt lógicos (Cmd +/-/0 lo cambian)
     scale: f64, // factor de escala de la pantalla actual
+    palette: palette::Palette,
 }
 
 // Columnas y filas que caben en `w`x`h` píxeles dejando `pad` de margen por cada lado.
@@ -187,6 +189,9 @@ impl ApplicationHandler<()> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if self.paleta_evento(el, &event) {
+            return; // Cmd+P, o la paleta abierta se queda con teclas y mouse
+        }
         if let WindowEvent::KeyboardInput { event: k, .. } = &event
             && k.state.is_pressed()
         {
@@ -217,6 +222,10 @@ impl ApplicationHandler<()> for App {
                 if self.atajo(&event) {
                     return;
                 }
+                // Cmd+flechas/borrar son atajos del prompt (Ctrl+A/E/U/K); en vim/less no van
+                if self.mods.super_key() && self.grid.is_alt() {
+                    return;
+                }
                 if let (Some(bytes), Some(r)) = (input::key_bytes(&event, self.mods, self.grid.app_cursor), &mut self.ready) {
                     self.tecla = Some(Instant::now());
                     self.grid.snap();
@@ -241,6 +250,10 @@ impl ApplicationHandler<()> for App {
                 r.gpu.resize(size.width, size.height);
                 let t = Instant::now();
                 r.font.draw(&mut r.gpu.buf, size.width as usize, &self.grid);
+                if self.palette.open {
+                    r.font.draw_palette(&mut r.gpu.buf, size.width as usize, size.height as usize, &self.palette);
+                    r.gpu.invalidar(); // el recuadro tapa filas que la grilla considera limpias
+                }
                 let draw = t.elapsed();
                 // filas de texto sucias -> filas de píxeles (cada fila de texto mide `ch` píxeles)
                 let (ch, pad) = (r.font.ch, r.font.pad);
@@ -278,6 +291,7 @@ fn main() {
         ready: None,
         tecla:None,
         mouse: input::Mouse::default(),
+        palette: Default::default(),
     };
     event_loop.run_app(&mut app).unwrap();
 }
@@ -396,7 +410,13 @@ impl App {
 
     fn clic(&mut self, pressed: bool) {
         if !pressed {
+            // clic simple sin arrastre en la línea de comandos: mueve el cursor de zsh ahí
+            // shortcut: Shift+clic / Shift+←→ (seleccionar dentro de la línea) no existen todavía
+            let simple = self.mouse.drag && self.mouse.clicks == 1 && !self.mods.shift_key() && !self.mods.super_key();
             self.mouse.drag = false;
+            if simple && self.pos_abs() == Some(self.mouse.anchor) && !self.exited && let Some(b) = self.grid.clic_en_linea(self.mouse.anchor) {
+                self.escribir(&b);
+            }
             return;
         }
         let Some(p) = self.pos_abs() else { return };

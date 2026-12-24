@@ -44,3 +44,8 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 - `Cmd+↑` / `Cmd+↓`: saltar al prompt anterior / siguiente.
 - Clic en la barra o `Cmd+clic` en un bloque: selecciona su salida.
 - `Cmd+Shift+C`: copia la salida del último comando.
+
+## Edición y paleta
+
+- `Cmd+←/→`: inicio/fin de línea · `Option+←/→`: palabra · `Cmd+Backspace`: borrar hasta el inicio · clic en el comando: mueve el cursor ahí.
+- `Cmd+P`: paleta (acciones, comandos de la sesión y `~/.zsh_history`). `Enter` escribe el comando sin correrlo, `Cmd+Enter` lo corre, `Esc` cierra.

@@ -33,7 +33,6 @@ const M_D0: u16 = 16; // la D llegó con el cursor en la columna 0 (la fila mism
 const OSC_MAX: usize = 1024; // título/cwd más largos que esto se ignoran
 
 // Un bloque = un comando: prompt, lo que se escribió, su salida. Líneas absolutas (las mismas de la selección).
-// shortcut: no guardamos la columna de la B (input_col); nada la usa todavía.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
     pub prompt: usize,
@@ -41,6 +40,20 @@ pub struct Block {
     pub output: Option<usize>, // fila de la C (empieza la salida)
     pub end: Option<usize>,    // última línea del bloque (None = sigue en curso)
     pub exit: Option<i32>,
+}
+
+// Flechas para llevar el cursor de `cur` a `target` en la línea de comandos: (derecha?, cuántas).
+// `b` = inicio de lo escrito (antes de él se recorta); `spacer` dice si una celda es la mitad de un ancho.
+// shortcut: cuenta todas las celdas de las filas intermedias (asume wrap suave); un salto de línea real en el comando falla.
+pub fn pasos(cur: Pos, mut target: Pos, b: Pos, cols: usize, spacer: impl Fn(Pos) -> bool) -> (bool, usize) {
+    target = target.max(b);
+    if target.1 > 0 && spacer(target) {
+        target.1 -= 1;
+    }
+    let lin = |p: Pos| p.0 * cols + p.1;
+    let (lo, hi) = (lin(cur).min(lin(target)), lin(cur).max(lin(target)));
+    let n = (lo..hi).filter(|&i| !spacer((i / cols, i % cols))).count();
+    (lin(target) > lin(cur), n)
 }
 
 // Prompt anterior (< from) / siguiente (> from) en una lista de líneas de prompt ordenada.
@@ -114,6 +127,7 @@ pub struct Grid {
     marks: Vec<u16>,          // marcas OSC 133 por fila (física, rota con `origin`, como `wraps`)
     alt_marks: Vec<u16>,
     hmarks: VecDeque<u16>,    // lo mismo para cada fila del historial
+    input_col: usize,         // columna de la última marca B (dónde empieza lo que escribes); tras un resize zsh repinta y la renueva
     pub title: Option<String>, // OSC 0/2
     pub cwd: Option<String>,   // OSC 7
     pub title_changed: bool,   // main.rs lo apaga al actualizar la ventana
@@ -131,7 +145,7 @@ impl Grid {
             app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG,
-            marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), title: None, cwd: None, title_changed: false,
+            marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
         }
     }
 
@@ -752,6 +766,9 @@ impl Perform for Grid {
                 };
                 let fila = (self.origin + self.cy) % self.rows;
                 self.marks[fila] |= f;
+                if f == M_B {
+                    self.input_col = self.cx;
+                }
                 if f & M_D != 0 && let Some(e) = p.get(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok()) && e >= 0 {
                     self.marks[fila] = self.marks[fila] & 0xff | (e.min(254) as u16 + 1) << 8;
                 }
@@ -1020,6 +1037,26 @@ impl Grid {
             }
         }
         v
+    }
+
+    // Bytes de flechas que mueven el cursor de zsh a `target`; None si no estamos escribiendo en un prompt.
+    pub fn clic_en_linea(&self, target: Pos) -> Option<Vec<u8>> {
+        let b = self.blocks().last().copied().filter(|b| b.output.is_none() && b.end.is_none())?;
+        let b = (b.input?, self.input_col);
+        let cur = (self.last_line(), self.cx);
+        if self.in_alt || self.view != 0 || target.0 < b.0 || target.0 > cur.0 {
+            return None;
+        }
+        let h = self.history.len();
+        let spacer = |(a, x): Pos| a >= h && self.cells.get((a - h) * self.cols + x).is_some_and(|c| c.attrs & SPACER != 0);
+        let (der, n) = pasos(cur, target, b, self.cols, spacer);
+        let tecla = match (der, self.app_cursor) {
+            (true, true) => "\x1bOC",
+            (true, false) => "\x1b[C",
+            (false, true) => "\x1bOD",
+            (false, false) => "\x1b[D",
+        };
+        (n > 0).then(|| tecla.repeat(n).into_bytes())
     }
 
     // Última línea de la pantalla con contenido (para el alto de un bloque en curso).
@@ -1563,6 +1600,35 @@ mod tests {
         assert!(g.prompts().contains(&g.abs_line(0)));
         while g.goto_prompt(false) && g.view > 0 {}
         assert_eq!(g.view, 0);
+    }
+
+    #[test]
+    fn pasos_misma_fila_y_clamp() {
+        let no = |_: Pos| false;
+        assert_eq!(pasos((0, 10), (0, 7), (0, 2), 20, no), (false, 3));
+        assert_eq!(pasos((0, 5), (0, 9), (0, 2), 20, no), (true, 4));
+        assert_eq!(pasos((0, 5), (0, 0), (0, 2), 20, no), (false, 3)); // antes de B: se recorta a B
+        assert_eq!(pasos((0, 5), (0, 5), (0, 2), 20, no).1, 0);
+    }
+    #[test]
+    fn pasos_filas_con_wrap_y_anchos() {
+        let no = |_: Pos| false;
+        assert_eq!(pasos((2, 3), (1, 18), (1, 2), 20, no), (false, 5)); // 3 + 2
+        assert_eq!(pasos((1, 18), (2, 3), (1, 2), 20, no), (true, 5));
+        // ancho en (0,4)+(0,5)=spacer: ir de 3 a 7 cuenta 3 (no 4); apuntar al spacer cae en el ancho
+        let sp = |p: Pos| p == (0, 5);
+        assert_eq!(pasos((0, 3), (0, 7), (0, 0), 20, sp), (true, 3));
+        assert_eq!(pasos((0, 3), (0, 5), (0, 0), 20, sp), (true, 1));
+    }
+    #[test]
+    fn clic_en_linea_solo_en_prompt() {
+        let mut g = Grid::new(20, 8);
+        feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07hola");
+        assert_eq!(g.clic_en_linea((0, 3)), Some(b"\x1b[D".repeat(3)));
+        assert_eq!(g.clic_en_linea((0, 0)), Some(b"\x1b[D".repeat(4))); // recorta a B (col 2)
+        assert_eq!(g.clic_en_linea((0, 6)), None); // ya está ahí
+        feed(&mut g, "\r\n\x1b]133;C\x07");
+        assert_eq!(g.clic_en_linea((0, 3)), None); // corre un comando
     }
 }
 
