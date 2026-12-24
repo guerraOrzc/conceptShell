@@ -6,7 +6,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, Quit }
+pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, Ask, Explain, Quit }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind { Action(Act), Cmd }
@@ -18,7 +18,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-const ACCIONES: [(&str, &str, Act); 12] = [
+const ACCIONES: [(&str, &str, Act); 14] = [
     ("Copy", "⌘C", Act::Copy),
     ("Paste", "⌘V", Act::Paste),
     ("Clear", "⌘K", Act::Clear),
@@ -30,6 +30,8 @@ const ACCIONES: [(&str, &str, Act); 12] = [
     ("Copy last output", "⌘⇧C", Act::CopyLast),
     ("Toggle cursor blink", "", Act::Blink),
     ("Open config file", "", Act::Config),
+    ("Ask AI…", "⌘I", Act::Ask),
+    ("Explain last command", "⌘⇧E", Act::Explain),
     ("Quit", "⌘Q", Act::Quit),
 ];
 
@@ -188,14 +190,9 @@ fn leer_historial() -> Vec<String> {
 }
 
 // Comandos de esta sesión (de las líneas de entrada de los bloques), más nuevo primero.
-// shortcut: no hay columna de la marca B, así que el prompt se quita buscando su terminador (❯ ➜ % $ # >); con otro prompt puede quedar texto de más.
 fn comandos_sesion(g: &crate::grid::Grid) -> Vec<String> {
     let v = g.blocks().into_iter().rev().filter_map(|b| {
-        let i = b.input?;
-        let fin = b.output.map_or(i, |o| o.saturating_sub(1).max(i));
-        let t = g.text_between((i, 0), (fin, usize::MAX)).replace('\n', " ");
-        let ini = ["❯ ", "➜ ", "% ", "$ ", "# ", "> "].iter().filter_map(|m| t.find(m).map(|p| p + m.len())).min().unwrap_or(0);
-        Some(t[ini..].trim().to_string())
+        crate::aipanel::texto_comando(g, &b)
     });
     dedup(v)
 }
@@ -302,6 +299,8 @@ impl App {
                 self.redraw();
             }
             Act::Config => abrir_config(),
+            Act::Ask => self.abrir_ia(crate::ai::AiKind::Command),
+            Act::Explain => self.abrir_ia(crate::ai::AiKind::Explain),
             Act::Quit => el.exit(),
         }
     }

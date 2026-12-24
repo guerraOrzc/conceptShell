@@ -296,6 +296,91 @@ impl Font {
     }
 }
 
+const IA_FILAS: usize = 8; // líneas de respuesta visibles
+
+impl Font {
+    fn texto(&mut self, buf: &mut [u32], width: usize, t: &str, (x, y): (usize, usize), max: usize, colors: (u32, u32)) {
+        for (k, c) in t.chars().take(max).enumerate() {
+            self.draw_glyph(buf, width, c, (x + k * self.cw, y, 1), colors);
+        }
+    }
+
+    // Panel de IA abajo (mismo estilo que la paleta): consulta, estado, respuesta con scroll y comando sugerido.
+    pub fn draw_ai(&mut self, buf: &mut [u32], width: usize, height: usize, p: &mut crate::aipanel::Panel) {
+        use crate::ai::{AiKind, AiStatus};
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
+        let polo = if claro { 0 } else { 0xffffff };
+        let (caja, borde, sel) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35), mezcla(self.bg, polo, 20));
+        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), if claro { 0x0969da } else { 0x58a6ff });
+        let rojo = if claro { 0xcf222e } else { 0xff7b72 };
+        let rect = |buf: &mut [u32], x: usize, y: usize, w: usize, h: usize, c: u32| {
+            for row in buf.chunks_mut(width).skip(y).take(h) {
+                if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
+                    px.fill(c);
+                }
+            }
+        };
+        let (bw, rh) = ((width * 6 / 10).max(self.cw * 30).min(width), self.ch + 6);
+        let cols = bw.saturating_sub(24) / self.cw;
+        let (status, error) = (p.snap.status.clone(), matches!(p.snap.status, AiStatus::Error(_)));
+        let cuerpo = match &status {
+            AiStatus::NoKey => crate::aipanel::AYUDA_SIN_CLAVE.to_string(),
+            AiStatus::Error(e) => e.clone(),
+            _ => p.snap.text.clone(),
+        };
+        let lineas = crate::aipanel::envolver(&cuerpo, cols);
+        let vis = lineas.len().min(IA_FILAS.min(height.saturating_sub(self.ch * 6) / rh));
+        p.scroll = p.scroll.min(lineas.len() - vis);
+        let cmd = p.snap.command.clone().filter(|c| !c.is_empty());
+        let (qh, extra) = (rh + 6, if cmd.is_some() { 2 * rh } else { 0 });
+        let (bh, x) = (qh + rh + vis * rh + extra + 6, (width - bw) / 2);
+        let y = height.saturating_sub(bh + self.ch);
+        rect(buf, x, y, bw, bh, borde);
+        rect(buf, x + 1, y + 1, bw - 2, bh - 2, caja);
+        let tx = x + 12;
+        // consulta (modo Command) o título (modo Explain)
+        let ty = y + 6;
+        if p.kind == AiKind::Explain {
+            self.texto(buf, width, "Explain last command", (tx, ty), cols, (acento, caja));
+        } else {
+            let q: Vec<char> = p.query.chars().collect();
+            let q: String = q[q.len().saturating_sub(cols.saturating_sub(3))..].iter().collect();
+            if q.is_empty() {
+                self.texto(buf, width, "Describe what you want to do…", (tx, ty), cols, (tenue, caja));
+            }
+            self.texto(buf, width, &q, (tx, ty), cols, (txt, caja));
+            rect(buf, tx + q.chars().count() * self.cw, ty, 2, self.ch, txt); // cursor
+        }
+        rect(buf, x + 1, y + qh - 3, bw - 2, 1, borde);
+        // estado
+        let pts = ".".repeat((p.t0.elapsed().as_millis() / 300 % 4) as usize);
+        let (st, col) = match &status {
+            AiStatus::Thinking => (format!("Thinking{pts}"), tenue),
+            AiStatus::Idle if p.asked => (format!("Thinking{pts}"), tenue),
+            AiStatus::Streaming => (format!("Streaming{pts}"), tenue),
+            AiStatus::NoKey => ("No credentials".to_string(), rojo),
+            AiStatus::Error(_) => ("Error".to_string(), rojo),
+            AiStatus::Done if lineas.len() > vis => ("Done · ↑/↓ scroll".to_string(), tenue),
+            _ => (String::new(), tenue),
+        };
+        self.texto(buf, width, &st, (tx, y + qh + 3), cols, (col, caja));
+        // respuesta
+        for (i, l) in lineas.iter().skip(p.scroll).take(vis).enumerate() {
+            let c = if error || status == AiStatus::NoKey { rojo } else { txt };
+            self.texto(buf, width, l, (tx, y + qh + rh + i * rh + 3), cols, (c, caja));
+        }
+        // comando sugerido
+        if let Some(c) = cmd {
+            let cy = y + qh + rh + vis * rh;
+            rect(buf, x + 1, cy, bw - 2, rh, sel);
+            let primera = c.lines().next().unwrap_or("");
+            let corto = if primera.chars().count() > cols || c.lines().count() > 1 { format!("{}…", primera.chars().take(cols.saturating_sub(1)).collect::<String>()) } else { primera.to_string() };
+            self.texto(buf, width, &corto, (tx, cy + 3), cols, (acento, sel));
+            self.texto(buf, width, "Enter insert · Cmd+Enter run · Esc close", (tx, cy + rh + 3), cols, (tenue, caja));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +407,19 @@ mod tests {
         for c in "✓★→日本語한국어".chars() {
             let g = f.rasterizar(c);
             assert!(g.bmp.iter().any(|&b| b > 0), "{c} sin cobertura");
+        }
+    }
+
+    #[test]
+    fn panel_ia_dibuja_sin_romper() {
+        use crate::ai::{AiState, AiStatus};
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        for (w, h) in [(1600, 1000), (200, 100)] {
+            let mut buf = vec![f.bg; w * h];
+            let mut p = crate::aipanel::Panel { open: true, scroll: 99, ..Default::default() };
+            p.snap = AiState { status: AiStatus::NoKey, text: String::new(), command: Some("ls -la".into()) };
+            f.draw_ai(&mut buf, w, h, &mut p);
+            assert!(buf.iter().any(|&px| px != f.bg) || w < 300);
         }
     }
 }

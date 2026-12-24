@@ -8,6 +8,9 @@ pub struct Config {
     pub padding: f32, // margen en px lógicos
     pub background: Option<u32>,
     pub foreground: Option<u32>,
+    pub ai_model: String,
+    pub ai_effort: String, // low|medium|high|xhigh|max
+    pub ai_enabled: bool,
 }
 
 impl Default for Config {
@@ -21,6 +24,9 @@ impl Default for Config {
             padding: 8.0,
             background: None,
             foreground: None,
+            ai_model: "claude-opus-5-6".into(),
+            ai_effort: "low".into(),
+            ai_enabled: true,
         }
     }
 }
@@ -52,6 +58,9 @@ pub fn parse(text: &str) -> Config {
             "padding" => v.parse().ok().filter(|s: &f32| *s >= 0.0 && *s <= 200.0).map(|s| c.padding = s).is_some(),
             "background" => color(v).map(|x| c.background = Some(x)).is_some(),
             "foreground" => color(v).map(|x| c.foreground = Some(x)).is_some(),
+            "ai_model" => !v.is_empty() && { c.ai_model = v.into(); true },
+            "ai_effort" => ["low", "medium", "high", "xhigh", "max"].contains(&v) && { c.ai_effort = v.into(); true },
+            "ai_enabled" => v.parse().ok().map(|b| c.ai_enabled = b).is_some(),
             _ => continue, // clave desconocida: se ignora
         };
         if !ok {
@@ -104,5 +113,15 @@ mod tests {
         assert_eq!(c.background, Some(0x102030));
         assert_eq!(c.foreground, None);
         assert_eq!(color("#12345"), None);
+    }
+
+    #[test]
+    fn ia() {
+        let c = parse("");
+        assert_eq!((c.ai_model.as_str(), c.ai_effort.as_str(), c.ai_enabled), ("claude-opus-5-6", "low", true));
+        let c = parse("ai_model = claude-sonnet-5-6\nai_effort = high\nai_enabled = false");
+        assert_eq!((c.ai_model.as_str(), c.ai_effort.as_str(), c.ai_enabled), ("claude-sonnet-5-6", "high", false));
+        assert_eq!(parse("ai_effort = enorme").ai_effort, "low");
+        assert!(parse("ai_enabled = quizas").ai_enabled);
     }
 }

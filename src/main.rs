@@ -1,3 +1,5 @@
+mod ai;
+mod aipanel;
 mod config;
 mod gpu;
 mod grid;
@@ -55,6 +57,9 @@ struct App {
     size: f32,  // tamaño de fuente actual en pt lógicos (Cmd +/-/0 lo cambian)
     scale: f64, // factor de escala de la pantalla actual
     palette: palette::Palette,
+    ai: ai::Ai,
+    ai_panel: aipanel::Panel,
+    ai_tick: Instant, // próximo redibujo para animar "Thinking…"
 }
 
 // Columnas y filas que caben en `w`x`h` píxeles dejando `pad` de margen por cada lado.
@@ -175,22 +180,32 @@ impl ApplicationHandler<()> for App {
 
     // Parpadeo: despertamos cada 530 ms solo si la ventana tiene foco.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if !(self.cfg.cursor_blink && self.grid.focused) {
-            return el.set_control_flow(ControlFlow::Wait);
-        }
-        if Instant::now() >= self.next_blink {
-            self.grid.blink_on = !self.grid.blink_on;
-            self.next_blink = Instant::now() + BLINK;
-            if let Some(r) = &self.ready {
-                r.window.request_redraw();
+        let mut next = None;
+        if self.cfg.cursor_blink && self.grid.focused {
+            if Instant::now() >= self.next_blink {
+                self.grid.blink_on = !self.grid.blink_on;
+                self.next_blink = Instant::now() + BLINK;
+                self.redraw();
             }
+            next = Some(self.next_blink);
         }
-        el.set_control_flow(ControlFlow::WaitUntil(self.next_blink));
+        // panel de IA esperando respuesta: un redibujo cada 300 ms para los puntos (con temporizador, no en bucle)
+        if self.ai_panel.open && self.ai_panel.ocupado() {
+            if Instant::now() >= self.ai_tick {
+                self.ai_tick = Instant::now() + Duration::from_millis(300);
+                self.redraw();
+            }
+            next = Some(next.map_or(self.ai_tick, |n| n.min(self.ai_tick)));
+        }
+        el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if self.paleta_evento(el, &event) {
             return; // Cmd+P, o la paleta abierta se queda con teclas y mouse
+        }
+        if self.ia_evento(&event) {
+            return; // Cmd+I / Cmd+Shift+E, o el panel de IA abierto se queda con teclas y mouse
         }
         if let WindowEvent::KeyboardInput { event: k, .. } = &event
             && k.state.is_pressed()
@@ -254,6 +269,11 @@ impl ApplicationHandler<()> for App {
                     r.font.draw_palette(&mut r.gpu.buf, size.width as usize, size.height as usize, &self.palette);
                     r.gpu.invalidar(); // el recuadro tapa filas que la grilla considera limpias
                 }
+                if self.ai_panel.open {
+                    self.ai_panel.snap = self.ai.snapshot(); // se relee en cada frame mientras está abierto
+                    r.font.draw_ai(&mut r.gpu.buf, size.width as usize, size.height as usize, &mut self.ai_panel);
+                    r.gpu.invalidar();
+                }
                 let draw = t.elapsed();
                 // filas de texto sucias -> filas de píxeles (cada fila de texto mide `ch` píxeles)
                 let (ch, pad) = (r.font.ch, r.font.pad);
@@ -280,6 +300,9 @@ fn main() {
     grid.set_default_colors(cfg.foreground.unwrap_or(grid::FG), cfg.background.unwrap_or(grid::BG));
     let mut app = App {
         proxy: event_loop.create_proxy(),
+        ai: ai::Ai::new(&cfg, event_loop.create_proxy()),
+        ai_panel: Default::default(),
+        ai_tick: Instant::now(),
         size: cfg.font_size,
         scale: 1.0,
         cfg,

@@ -49,3 +49,14 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 
 - `Cmd+←/→`: inicio/fin de línea · `Option+←/→`: palabra · `Cmd+Backspace`: borrar hasta el inicio · clic en el comando: mueve el cursor ahí.
 - `Cmd+P`: paleta (acciones, comandos de la sesión y `~/.zsh_history`). `Enter` escribe el comando sin correrlo, `Cmd+Enter` lo corre, `Esc` cierra.
+
+## IA
+
+- `Cmd+I` (o paleta → "Ask AI…"): panel abajo; escribe lo que quieres hacer y `Enter` pide un comando.
+- `Cmd+Shift+E` (o paleta → "Explain last command"): explica el último comando (o propone un arreglo) y se envía al abrir.
+- Con un comando sugerido: `Enter` lo escribe en el prompt sin correrlo · `Cmd+Enter` lo escribe y lo corre · `Esc` cierra y cancela · `Cmd+C` copia la respuesta · `↑/↓` o rueda: scroll.
+- Qué se envía (solo cuando lo pides, nunca antes): tu pregunta, la carpeta actual, el shell, el último comando terminado y el final (hasta 4000 caracteres) de su salida con su código de salida.
+- Credenciales (una de estas): `ant auth login`, la variable `ANTHROPIC_API_KEY`, o una clave en el llavero:
+
+      security add-generic-password -s terminal-claude -a api -w
+
