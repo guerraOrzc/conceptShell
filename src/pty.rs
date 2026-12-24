@@ -1,4 +1,5 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::path::PathBuf;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -93,9 +94,12 @@ fn matar_y_recoger(mut c: Box<dyn Child + Send + Sync>) -> std::thread::JoinHand
 
 impl Pty {
     // Lanza el shell. Los bytes que salgan de él se mandan a la ventana por `proxy`.
-    pub fn spawn(cols: u16, rows: u16, shell: &str, proxy: EventLoopProxy<()>) -> Pty {
+    pub fn spawn(cols: u16, rows: u16, shell: &str, cwd: Option<PathBuf>, proxy: EventLoopProxy<()>) -> Pty {
         let pair = native_pty_system().openpty(size(cols, rows)).expect("no se pudo abrir el pty");
-        let cmd = shell_command(shell);
+        let mut cmd = shell_command(shell);
+        if let Some(d) = cwd {
+            cmd.cwd(d); // si es None queda $HOME (lo puso shell_command)
+        }
         let child = pair.slave.spawn_command(cmd).expect("no se pudo lanzar el shell");
         let mut reader = pair.master.try_clone_reader().unwrap();
         let writer = pair.master.take_writer().unwrap();

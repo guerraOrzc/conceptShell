@@ -147,11 +147,11 @@ impl App {
     }
 
     // Crea la sesión de un panel que ocupará `rect`.
-    fn crear_sesion(&self, rect: Rect) -> Option<Session> {
+    fn crear_sesion(&self, rect: Rect, cwd: Option<std::path::PathBuf>) -> Option<Session> {
         let f = &self.ready.as_ref()?.font;
         let (c, r) = celdas(rect.w, rect.h, f.pad, f.cw, f.ch);
         let colors = (self.cfg.foreground.unwrap_or(grid::FG), self.cfg.background.unwrap_or(grid::BG));
-        Some(Session::new(c, r, &self.cfg.shell, colors, self.proxy.clone()))
+        Some(Session::new(c, r, &self.cfg.shell, colors, cwd, self.proxy.clone()))
     }
 
     // El foco cambió (o el panel activo): cursor sólido, título de la ventana y redibujo.
@@ -170,7 +170,8 @@ impl App {
     pub fn new_tab(&mut self) {
         let Some(area) = self.area() else { return };
         let tab = Tab::new();
-        let Some(s) = self.crear_sesion(area) else { return };
+        let cwd = self.sessions.get(&self.tabs.get(self.active).map_or(0, |t| t.focus)).and_then(|s| s.cwd());
+        let Some(s) = self.crear_sesion(area, cwd) else { return };
         self.sessions.insert(tab.focus, s);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -213,7 +214,8 @@ impl App {
         let Some(id) = layout::split(&mut self.tabs[self.active], foco, dir) else { return };
         // el shell nace ya con el tamaño que le toca (así no recibe un resize al arrancar)
         let rect = layout::rects(&self.tabs[self.active].root, area).into_iter().find(|p| p.0 == id).map_or(area, |p| p.1);
-        let Some(s) = self.crear_sesion(rect) else { return };
+        let cwd = self.sessions.get(&foco).and_then(|s| s.cwd());
+        let Some(s) = self.crear_sesion(rect, cwd) else { return };
         self.sessions.insert(id, s);
         self.relayout();
         self.foco_cambio();

@@ -1,6 +1,7 @@
 // Una sesión = todo lo de UN terminal: grilla, parser, pty y su estado (selección, rueda, si el shell terminó).
 use crate::grid::Grid;
 use crate::{input, pty};
+use std::path::PathBuf;
 use winit::event_loop::EventLoopProxy;
 
 // Bytes que sacamos del buffer por vuelta dentro de `pump`.
@@ -16,10 +17,10 @@ pub struct Session {
 
 impl Session {
     // Lanza el shell. Su hilo lector avisa por `proxy` (un solo aviso pendiente a la vez).
-    pub fn new(cols: usize, rows: usize, shell: &str, colors: (u32, u32), proxy: EventLoopProxy<()>) -> Session {
+    pub fn new(cols: usize, rows: usize, shell: &str, colors: (u32, u32), cwd: Option<PathBuf>, proxy: EventLoopProxy<()>) -> Session {
         let mut grid = Grid::new(cols, rows);
         grid.set_default_colors(colors.0, colors.1);
-        let pty = pty::Pty::spawn(cols as u16, rows as u16, shell, proxy);
+        let pty = pty::Pty::spawn(cols as u16, rows as u16, shell, cwd, proxy);
         Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default() }
     }
 
@@ -57,10 +58,47 @@ impl Session {
     // Título del panel: el que puso el shell, si no la carpeta actual, si no "terminal".
     pub fn titulo(&self) -> String {
         let g = &self.grid;
+        let carpeta = g.cwd.as_deref().map(crate::aipanel::decodificar);
         g.title.as_deref().filter(|t| !t.is_empty())
-            .or_else(|| g.cwd.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty()))
+            .or_else(|| carpeta.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty()))
             .unwrap_or("terminal")
             .to_string()
+    }
+
+    // Carpeta actual del shell (la última que avisó por OSC 7), si existe.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.grid.cwd.as_deref().and_then(cwd_de_osc7)
+    }
+}
+
+// OSC 7 (`file://host/ruta%20x` o una ruta suelta) -> carpeta que existe; si no, None (y se usa $HOME).
+// shortcut: se ignora el host, así que un ssh a otra máquina abre una carpeta local con ese nombre si existe.
+pub fn cwd_de_osc7(raw: &str) -> Option<PathBuf> {
+    let ruta = match raw.strip_prefix("file://") {
+        Some(r) => &r[r.find('/')?..],
+        None => raw,
+    };
+    let p = PathBuf::from(crate::aipanel::decodificar(ruta));
+    (p.is_absolute() && p.is_dir()).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cwd_de_osc7;
+
+    #[test]
+    fn cwd_osc7() {
+        let d = std::env::temp_dir().join("term cwd é test");
+        std::fs::create_dir_all(&d).unwrap();
+        let ruta = d.to_str().unwrap().replace(' ', "%20").replace('é', "%C3%A9");
+        for host in ["", "localhost", "mi-mac.local"] {
+            assert_eq!(cwd_de_osc7(&format!("file://{host}{ruta}")), Some(d.clone()), "host {host:?}");
+        }
+        assert_eq!(cwd_de_osc7(d.to_str().unwrap()), Some(d.clone())); // ruta suelta
+        assert_eq!(cwd_de_osc7("file://host/no/existe/xyz"), None);
+        assert_eq!(cwd_de_osc7("relativa/dir"), None);
+        assert_eq!(cwd_de_osc7("file://host"), None);
+        std::fs::remove_dir(&d).unwrap();
     }
 }
 
