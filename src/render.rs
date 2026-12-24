@@ -1,5 +1,5 @@
 use crate::layout::Rect;
-use crate::grid::{Grid, BOLD, DIM, INVERSE, SPACER, UNDERLINE, WIDE};
+use crate::grid::{Grid, BOLD, CLUSTER, DIM, INVERSE, SPACER, UNDERLINE, WIDE};
 use fontdue::{Font as Fd, FontSettings};
 use std::collections::HashMap;
 
@@ -23,9 +23,34 @@ const RESPALDO: [(&str, u32); 4] = [
     ("/System/Library/Fonts/CJKSymbolsFallback.ttc", 0),
 ];
 
+// fontdue + los bytes de la fuente, para consultar el cmap Unicode con ttf-parser.
+// fontdue mezcla TODOS los subtables del cmap y el de Mac Roman (plataforma 1) pisa a Unicode en 0x80-0xFF:
+// é (U+00E9) salía como È. shortcut: sólo corregimos Latin-1 (0x80-0xFF), que es donde Mac Roman choca; subir si aparece otro rango.
+struct Fuente {
+    fd: Fd,
+    data: Vec<u8>,
+    index: u32,
+}
+
+impl std::ops::Deref for Fuente {
+    type Target = Fd;
+    fn deref(&self) -> &Fd {
+        &self.fd
+    }
+}
+
+impl Fuente {
+    fn glifo(&self, c: char) -> u16 {
+        if !('\u{80}'..='\u{ff}').contains(&c) {
+            return self.fd.lookup_glyph_index(c);
+        }
+        ttf_parser::Face::parse(&self.data, self.index).ok().and_then(|f| f.glyph_index(c)).map_or(0, |g| g.0)
+    }
+}
+
 pub struct Font {
-    font: Fd,
-    fallbacks: Option<Vec<Fd>>, // se cargan la primera vez que falta un glifo
+    font: Fuente,
+    fallbacks: Option<Vec<Fuente>>, // se cargan la primera vez que falta un glifo
     px: f32,
     pub cw: usize, // ancho de celda
     pub ch: usize, // alto de celda
@@ -41,7 +66,8 @@ impl Font {
     pub fn new(path: &str, index: u32, px: f32) -> Font {
         let load = |path: &str, index: u32| {
             let data = std::fs::read(path).map_err(|e| e.to_string())?;
-            Fd::from_bytes(data, FontSettings { collection_index: index, scale: px, ..Default::default() }).map_err(|e| e.to_string())
+            let fd = Fd::from_bytes(data.as_slice(), FontSettings { collection_index: index, scale: px, ..Default::default() }).map_err(|e| e.to_string())?;
+            Ok::<_, String>(Fuente { fd, data, index })
         };
         let font = load(path, index).unwrap_or_else(|e| {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
@@ -70,13 +96,14 @@ impl Font {
                 .iter()
                 .filter_map(|&(p, i)| {
                     let data = std::fs::read(p).ok()?;
-                    Fd::from_bytes(data, FontSettings { collection_index: i, scale: px, ..Default::default() }).ok()
+                    let fd = Fd::from_bytes(data.as_slice(), FontSettings { collection_index: i, scale: px, ..Default::default() }).ok()?;
+                    Some(Fuente { fd, data, index: i })
                 })
                 .collect()
         });
-        let found = std::iter::once(&self.font).chain(fallbacks.iter()).find(|f| f.lookup_glyph_index(c) != 0);
-        if let Some(f) = found {
-            let (m, bmp) = f.rasterize(c, px);
+        let found = std::iter::once(&self.font).chain(fallbacks.iter()).find_map(|f| Some((f, f.glifo(c))).filter(|g| g.1 != 0));
+        if let Some((f, gi)) = found {
+            let (m, bmp) = f.rasterize_indexed(gi, px);
             return Glyph { xmin: m.xmin, ymin: m.ymin, w: m.width, h: m.height, adv: m.advance_width, bmp, falta: false };
         }
         // nadie la tiene: caja hueca
@@ -132,8 +159,19 @@ impl Font {
                         }
                     }
                 }
-                if cell.ch != ' ' && cell.attrs & SPACER == 0 && !self.draw_emoji(buf, width, cell.ch, (ox, oy, celdas), bg) {
-                    self.draw_glyph(buf, width, cell.ch, (ox, oy, celdas), (fg, bg));
+                if cell.ch != ' ' && cell.attrs & SPACER == 0 {
+                    let cl = cell.attrs & CLUSTER != 0;
+                    if !self.draw_emoji(buf, width, cell.ch, cl, (ox, oy, celdas), bg) {
+                        if cl {
+                            // cluster que no es emoji (é = e + U+0301): la base y encima cada marca combinante
+                            // shortcut: las marcas se superponen sin posicionarlas (fontdue no hace GPOS); bien con acentos latinos, no con escrituras complejas
+                            for c in crate::grid::cluster_text(cell.ch).chars().filter(|&c| !matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}')) {
+                                self.draw_glyph(buf, width, c, (ox, oy, celdas), (fg, bg));
+                            }
+                        } else {
+                            self.draw_glyph(buf, width, cell.ch, (ox, oy, celdas), (fg, bg));
+                        }
+                    }
                 }
                 if es_cursor && !grid.focused {
                     // sin foco: cursor hueco (solo el borde de la celda)
@@ -193,13 +231,17 @@ impl Font {
 
     // Emoji a color en `celdas` de ancho. Devuelve false si `c` no es emoji o CoreText no lo tiene.
     // Solo se rasteriza al fallar el caché; lo no-ASCII que ninguna fuente tiene también se intenta aquí.
-    fn draw_emoji(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), bg: u32) -> bool {
+    // `cluster`: `c` es la clave de un grapheme cluster (la secuencia entera se compone en CoreText y se cachea por esa clave).
+    fn draw_emoji(&mut self, buf: &mut [u32], width: usize, c: char, cluster: bool, pos: (usize, usize, usize), bg: u32) -> bool {
         let (ox, oy, celdas) = pos;
-        if c.is_ascii() || !(crate::emoji::es_emoji(c) && (c as u32 >= 0x1F000 || celdas == 2) || self.falta(c)) {
+        let txt = if cluster { crate::grid::cluster_text(c) } else { c.to_string() };
+        let f = txt.chars().next().unwrap_or(' ');
+        let keycap = cluster && txt.ends_with('\u{20E3}');
+        if !keycap && (f.is_ascii() || !(crate::emoji::es_emoji(f) && (f as u32 >= 0x1F000 || celdas == 2) || !cluster && self.falta(f))) {
             return false;
         }
         let (w, h) = (celdas * self.cw, self.ch);
-        let bmp = self.emojis.entry((c, celdas)).or_insert_with(|| crate::emoji::rasterizar(c, w, h));
+        let bmp = self.emojis.entry((c, celdas)).or_insert_with(|| crate::emoji::rasterizar(&txt, w, h));
         let Some(bmp) = bmp else { return false };
         blit_rgba(buf, width, self.clip, (ox, oy), (w, h), bmp, bg);
         true
@@ -215,7 +257,7 @@ impl Font {
 
     // `pos` = (x, y, celdas de ancho): un carácter ancho se centra en 2 celdas.
     fn draw_glyph(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), colors: (u32, u32)) {
-        let ((ox, oy, celdas), (fg, bg)) = (pos, colors);
+        let ((ox, oy, celdas), (fg, _)) = (pos, colors);
         if !self.cache.contains_key(&c) {
             let g = self.rasterizar(c);
             self.cache.insert(c, g);
@@ -234,10 +276,14 @@ impl Font {
                     continue;
                 }
                 let a = m.bmp[gy * m.w + gx] as u32;
+                if a == 0 {
+                    continue;
+                }
                 if let Some(p) = buf.get_mut(y as usize * width + x as usize) {
-                    // mezcla por canal: cobertura `a` de 0 a 255
+                    // mezcla por canal sobre lo que ya hay (el fondo, o la base si es una marca combinante): cobertura `a` de 0 a 255
+                    let d = *p;
                     *p = [16, 8, 0].iter().fold(0, |acc, &s| {
-                        let (f, b) = ((fg >> s) & 255, (bg >> s) & 255);
+                        let (f, b) = ((fg >> s) & 255, (d >> s) & 255);
                         acc | (((f * a + b * (255 - a)) / 255) << s)
                     });
                 }
@@ -504,6 +550,23 @@ mod tests {
         assert_eq!(mezcla(0xff0000, 0x0000ff, 100), 0x0000ff);
     }
 
+    // Regresión: fontdue dejaba que el cmap Mac Roman pisara a Unicode (é → È, ü → ¸, ñ → Ò, à → †).
+    #[test]
+    fn latin1_usa_cmap_unicode() {
+        let mut p = vte::Parser::new();
+        let mut g = Grid::new(8, 1);
+        p.advance(&mut g, "éüñà".as_bytes());
+        assert_eq!(g.cell_at(0, 0).ch, '\u{e9}'); // el parser entrega UTF-8 bien: la grilla guarda U+00E9
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        for (c, mac) in [('é', 'È'), ('ü', '¸'), ('ñ', 'Ò'), ('à', '†')] {
+            let (a, b) = (f.rasterizar(c), f.rasterizar(mac));
+            assert!(!a.falta && (a.w, a.h, &a.bmp) != (b.w, b.h, &b.bmp), "{c} se dibujó como {mac}");
+            let gi = f.font.glifo(c);
+            let (_, bmp) = f.font.rasterize_indexed(gi, 28.0);
+            assert_eq!(bmp, a.bmp);
+        }
+    }
+
     #[test]
     fn ancho_se_dibuja_completo() {
         let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
@@ -558,13 +621,13 @@ mod tests {
         let mut buf = vec![0x112233u32; w * h];
         f.clip = Some(rect);
         // celda a medias dentro del rect: nada se pinta fuera
-        assert!(f.draw_emoji(&mut buf, w, '🙂', (rect.x + 30, rect.y + 10, 2), 0x112233));
+        assert!(f.draw_emoji(&mut buf, w, '🙂', false, (rect.x + 30, rect.y + 10, 2), 0x112233));
         assert!(buf.iter().enumerate().all(|(i, &p)| p == 0x112233 || (i % w >= 20 && i % w < 60 && i / w >= 10 && i / w < 40)));
         assert!(buf.iter().any(|&p| p != 0x112233), "no pintó nada");
         assert_eq!(f.emojis.len(), 1);
-        assert!(f.draw_emoji(&mut buf, w, '🙂', (rect.x, rect.y, 2), 0x112233));
+        assert!(f.draw_emoji(&mut buf, w, '🙂', false, (rect.x, rect.y, 2), 0x112233));
         assert_eq!(f.emojis.len(), 1, "segunda vez debe salir del caché");
-        assert!(!f.draw_emoji(&mut buf, w, 'a', (0, 0, 1), 0)); // ASCII nunca entra
+        assert!(!f.draw_emoji(&mut buf, w, 'a', false, (0, 0, 1), 0)); // ASCII nunca entra
         f.set_px(20.0);
         assert!(f.emojis.is_empty());
     }

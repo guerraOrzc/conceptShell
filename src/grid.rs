@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
@@ -23,6 +24,41 @@ pub const UNDERLINE: u8 = 8;
 pub const INVERSE: u8 = 16;
 pub const WIDE: u8 = 32;   // carácter ancho (emoji, CJK): ocupa esta celda y la siguiente
 pub const SPACER: u8 = 64; // la celda de la derecha de un carácter ancho (no se dibuja)
+pub const CLUSTER: u8 = 128; // `ch` no es un carácter sino la clave (plano privado) de un grapheme cluster en `CLUSTERS`
+
+// Grapheme clusters (bandera 🇨🇴, tono de piel 👍🏽, ZWJ 👨‍👩‍👧, keycap 1️⃣, é = e + U+0301): la celda sigue siendo Copy y
+// guarda en `ch` un carácter del plano 15 que indexa esta tabla (global al proceso, así sobrevive a historial, reflow y pantalla alterna).
+// shortcut: la tabla no se limpia (se deduplica); al llenarse (~65k secuencias distintas) los componentes nuevos se descartan. Mejor: contar referencias y reciclar.
+struct Clusters {
+    textos: Vec<Box<str>>,
+    ids: HashMap<Box<str>, u32>,
+}
+static CLUSTERS: LazyLock<Mutex<Clusters>> = LazyLock::new(|| Mutex::new(Clusters { textos: Vec::new(), ids: HashMap::new() }));
+const ZWJ: char = '\u{200D}';
+const FE0F: char = '\u{FE0F}';
+const KEYCAP: char = '\u{20E3}';
+const CL_BASE: u32 = 0xF0000;
+const CL_MAX: usize = 0xFFFD; // 0xF0000..=0xFFFFD
+
+fn cluster_id(s: &str) -> Option<char> {
+    let mut t = CLUSTERS.lock().unwrap();
+    let id = match t.ids.get(s) {
+        Some(&id) => id,
+        None if t.textos.len() >= CL_MAX => return None,
+        None => {
+            let id = t.textos.len() as u32;
+            t.textos.push(s.into());
+            t.ids.insert(s.into(), id);
+            id
+        }
+    };
+    char::from_u32(CL_BASE + id)
+}
+
+// El texto completo de un cluster (la clave de una celda con CLUSTER).
+pub fn cluster_text(c: char) -> String {
+    CLUSTERS.lock().unwrap().textos.get((c as u32).wrapping_sub(CL_BASE) as usize).map(|s| s.to_string()).unwrap_or_default()
+}
 
 // Marcas por fila (OSC 133), un u16: bits bajos = qué marcas hay en la fila; byte alto = código de salida + 1 (0 = sin código).
 const M_A: u16 = 1; // inicio del prompt
@@ -71,6 +107,16 @@ pub struct Cell {
     pub bg: u32,
     pub attrs: u8,
 }
+impl Cell {
+    // Agrega el texto de la celda (el cluster completo si lo es).
+    pub fn push_text(&self, out: &mut String) {
+        if self.attrs & CLUSTER != 0 {
+            out.push_str(&cluster_text(self.ch));
+        } else {
+            out.push(self.ch);
+        }
+    }
+}
 const BLANK: Cell = Cell { ch: ' ', fg: FG, bg: BG, attrs: 0 };
 
 // Color de la paleta de 256: 16 base + cubo 6x6x6 + 24 grises.
@@ -113,7 +159,6 @@ pub struct Grid {
     pub autowrap: bool,       // ?7
     pub cursor_visible: bool, // ?25
     pub focused: bool,        // la ventana tiene el foco (si no: cursor hueco)
-    seq: u8,                  // 1 = justo después de un ZWJ, 2 = tras un indicador regional (ver `emoji_seq`)
     pub blink_on: bool,       // fase del parpadeo del cursor (main.rs lo alterna)
     pub bracketed_paste: bool, // ?2004
     pub replies: Vec<u8>,     // respuestas para el shell (DA, DSR...)
@@ -145,7 +190,7 @@ impl Grid {
             cx: 0, cy: 0, fg: FG, bg: BG, attrs: 0, top: 0, bot: rows - 1,
             saved: (0, 0, FG, BG, 0), saved_alt: (0, 0, FG, BG, 0),
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
-            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, seq: 0, bracketed_paste: false, replies: Vec::new(),
+            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG, pal: COLORS, dim: 0,
             marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
@@ -343,7 +388,7 @@ impl Grid {
             }
             let from = if l == lo.0 { lo.1 } else { 0 };
             let to = if l == hi.0 { hi.1.saturating_add(1) } else { usize::MAX };
-            let s: String = row.iter().skip(from).take(to.saturating_sub(from)).filter(|c| c.attrs & SPACER == 0).map(|c| c.ch).collect();
+            let s: String = row.iter().skip(from).take(to.saturating_sub(from)).filter(|c| c.attrs & SPACER == 0).fold(String::new(), |mut s, c| { c.push_text(&mut s); s });
             if l < hi.0 && self.line_wrap(l) {
                 out.push_str(&s);
                 nl = false;
@@ -687,38 +732,59 @@ impl Grid {
 }
 
 impl Grid {
-    // Secuencias de emoji (solo no-ASCII). Devuelve true si `c` ya quedó atendido y no hay que imprimirlo.
-    // shortcut: ZWJ (👨‍👩‍👧), banderas (🇨🇴) y tonos de piel (👍🏽) muestran solo el primer componente: se descartan
-    // los siguientes. Lo correcto es guardar el grapheme cluster completo por celda y que el render lo componga.
-    // También: el FE0F se pierde, así que al copiar sale el carácter base sin él.
-    fn emoji_seq(&mut self, c: char) -> bool {
-        let seq = std::mem::take(&mut self.seq);
-        match c {
-            '\u{200D}' => self.seq = 1,
-            '\u{FE0F}' => {
-                // presentación emoji: un carácter angosto (❤ ☺ ✔) pasa a ocupar 2 celdas
-                let fila = (self.origin + self.cy) % self.rows;
-                if self.cx > 0 && self.cx < self.cols {
-                    let i = fila * self.cols + self.cx;
-                    if self.cells[i - 1].attrs & (WIDE | SPACER) == 0 && crate::emoji::es_emoji(self.cells[i - 1].ch) {
-                        self.clear_halves(i, 1);
-                        self.cells[i - 1].attrs |= WIDE;
-                        self.cells[i] = Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: SPACER };
-                        self.cx += 1;
-                    }
-                }
-                self.seq = seq; // no rompe una secuencia en curso
-            }
-            '\u{1F3FB}'..='\u{1F3FF}' => {}
-            _ if seq == 1 => {}
-            _ if crate::emoji::es_indicador_regional(c) && seq == 2 => {}
-            _ => {
-                if crate::emoji::es_indicador_regional(c) {
-                    self.seq = 2;
-                }
-                return false;
-            }
+    // Si `c` continúa el cluster de la celda recién impresa (ZWJ, lo que sigue a un ZWJ, tono de piel, FE0F, keycap,
+    // segundo indicador regional, marca combinante), lo pega ahí y devuelve true. Un emoji angosto que se completa se ensancha a 2 celdas.
+    fn attach(&mut self, c: char) -> bool {
+        // shortcut: se pega a la celda de la izquierda del cursor aunque el cursor se haya movido ahí (CUP, etc.) sin imprimir; una marca suelta tras un salto es rara, si molesta guardar la posición del último print.
+        if self.cx == 0 || self.cx > self.cols {
+            return false;
         }
+        let fila = (self.origin + self.cy) % self.rows;
+        let i = fila * self.cols + self.cx;
+        let spacer = self.cells[i - 1].attrs & SPACER != 0;
+        if spacer && self.cx < 2 {
+            return false;
+        }
+        let p = if spacer { i - 2 } else { i - 1 };
+        let prev = self.cells[p];
+        let clustered = prev.attrs & CLUSTER != 0;
+        if prev.ch == ' ' && !clustered {
+            return false;
+        }
+        let es_ri = crate::emoji::es_indicador_regional;
+        // solo los candidatos piden el texto de la celda anterior (el CJK normal no asigna)
+        let cand = matches!(c, ZWJ | FE0F | '\u{FE0E}' | KEYCAP | '\u{1F3FB}'..='\u{1F3FF}') || es_ri(c) || c.width() == Some(0);
+        if !cand && !clustered {
+            return false;
+        }
+        let mut txt = if clustered { cluster_text(prev.ch) } else { prev.ch.to_string() };
+        let (first, after_zwj) = (txt.chars().next().unwrap_or(' '), txt.ends_with(ZWJ));
+        let join = match c {
+            ZWJ | FE0F | KEYCAP => true,
+            '\u{FE0E}' => return true, // shortcut: presentación de texto, se ignora (queda como estaba)
+            '\u{1F3FB}'..='\u{1F3FF}' => crate::emoji::es_emoji(first),
+            _ if es_ri(c) => es_ri(prev.ch) && !clustered,
+            _ => after_zwj || c.width() == Some(0),
+        };
+        if !join {
+            return false;
+        }
+        txt.push(c);
+        let Some(id) = cluster_id(&txt) else { return true };
+        self.cells[p].ch = id;
+        self.cells[p].attrs |= CLUSTER;
+        // ¿hay que ensanchar? FE0F / tono / keycap / emoji tras ZWJ sobre un carácter angosto (❤️, ☝🏽, 1️⃣)
+        let ensancha = match c {
+            FE0F | '\u{1F3FB}'..='\u{1F3FF}' => crate::emoji::es_emoji(first),
+            KEYCAP => true,
+            _ => after_zwj && crate::emoji::es_emoji(first) && crate::emoji::es_emoji(c),
+        };
+        if ensancha && self.cells[p].attrs & WIDE == 0 && self.cx < self.cols {
+            self.clear_halves(i, 1);
+            self.cells[p].attrs |= WIDE;
+            self.cells[i] = Cell { ch: ' ', fg: self.fg, bg: self.bg, attrs: SPACER };
+            self.cx += 1;
+            }
         true
     }
 }
@@ -727,17 +793,14 @@ impl Perform for Grid {
     fn print(&mut self, c: char) {
         self.snap();
         let mut w = 1;
-        if c.is_ascii() {
-            self.seq = 0;
-        } else {
-            if self.emoji_seq(c) {
+        if !c.is_ascii() {
+            if self.attach(c) {
                 return;
             }
             w = if crate::emoji::es_indicador_regional(c) { 2 } else { c.width().unwrap_or(1) };
         }
         if w == 0 {
-            // shortcut: marcas combinantes, ZWJ y selectores de variación se descartan (no se pegan a la letra anterior); si hace falta, guardarlos aparte.
-            return;
+            return; // una marca combinante sin carácter anterior al que pegarse (inicio de línea, tras un movimiento del cursor) se descarta
         }
         if w == 2 && self.cols < 2 {
             w = 1;
@@ -1357,7 +1420,7 @@ mod tests {
     fn fe0f_ensancha_la_celda_anterior() {
         let mut g = Grid::new(10, 2);
         feed(&mut g, "a❤\u{FE0F}b");
-        assert_eq!((g.cells[1].ch, g.cells[1].attrs), ('❤', WIDE));
+        assert_eq!((cluster_text(g.cells[1].ch), g.cells[1].attrs), ("❤\u{FE0F}".to_string(), WIDE | CLUSTER));
         assert_eq!((g.cells[2].ch, g.cells[2].attrs), (' ', SPACER));
         assert_eq!((g.cells[3].ch, g.cx), ('b', 4));
         feed(&mut g, "\r🚀\u{FE0F}"); // ya era ancho: no cambia
@@ -1365,11 +1428,11 @@ mod tests {
     }
 
     #[test]
-    fn secuencias_muestran_solo_el_primero() {
+    fn secuencias_se_copian_enteras() {
         let mut g = Grid::new(20, 2);
         feed(&mut g, "🇨🇴👍\u{1F3FD}👨\u{200D}👩x");
-        let s: String = g.cells.iter().take(8).filter(|c| c.attrs & SPACER == 0).map(|c| c.ch).collect();
-        assert_eq!(s.trim_end(), "🇨👍👨x");
+        let s: String = g.cells.iter().take(8).filter(|c| c.attrs & SPACER == 0).fold(String::new(), |mut s, c| { c.push_text(&mut s); s });
+        assert_eq!(s.trim_end(), "🇨🇴👍🏽👨\u{200D}👩x");
     }
 
     #[test]
@@ -1706,6 +1769,68 @@ mod tests {
         assert_eq!(g.clic_en_linea((0, 6)), None); // ya está ahí
         feed(&mut g, "\r\n\x1b]133;C\x07");
         assert_eq!(g.clic_en_linea((0, 3)), None); // corre un comando
+    }
+
+    // Cada secuencia: ocupa 1 celda base + SPACER (2 celdas, como un emoji ancho) y al copiar sale idéntica.
+    const CLUSTERS_T: [&str; 7] = ["🇨🇴", "👍🏽", "👨\u{200D}👩\u{200D}👧", "🏳\u{FE0F}\u{200D}🌈", "🧑\u{200D}💻", "1\u{FE0F}\u{20E3}", "❤\u{FE0F}"];
+
+    #[test]
+    fn cluster_ocupa_dos_celdas_y_se_copia_entero() {
+        for s in CLUSTERS_T {
+            let mut g = Grid::new(10, 3);
+            feed(&mut g, &format!("a{s}b"));
+            assert_eq!(g.cells[1].attrs & (WIDE | SPACER | CLUSTER), WIDE | CLUSTER, "{s:?}");
+            assert_eq!(g.cells[2].attrs & SPACER, SPACER, "{s:?}");
+            assert_eq!((g.cells[3].ch, g.cx), ('b', 4), "{s:?}: no debe quedar nada suelto");
+            assert_eq!(g.text_between((0, 0), (0, 9)), format!("a{s}b"), "{s:?}");
+            assert_eq!(cluster_text(g.cells[1].ch), s);
+        }
+    }
+
+    #[test]
+    fn dos_banderas_seguidas_son_dos_clusters() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "🇨🇴🇲🇽");
+        assert_eq!(g.cx, 4);
+        assert_eq!(g.text_between((0, 0), (0, 9)), "🇨🇴🇲🇽");
+    }
+
+    #[test]
+    fn acento_combinante_se_pega_a_la_letra() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "ae\u{301}b");
+        assert_eq!((g.cx, g.cells[1].attrs), (3, CLUSTER));
+        assert_eq!(cluster_text(g.cells[1].ch), "e\u{301}");
+        assert_eq!(g.cells[2].ch, 'b');
+        assert_eq!(g.text_between((0, 0), (0, 9)), "ae\u{301}b");
+        // sin base (inicio de línea) se descarta como antes
+        feed(&mut g, "\r\n\u{301}x");
+        assert_eq!((g.cells[10].ch, g.cells[11].ch), ('x', ' '));
+    }
+
+    #[test]
+    fn cluster_no_se_pega_a_un_espacio() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "ab\x1b[1;1H\u{301}\x1b[1;5H\u{200D}");
+        assert_eq!(g.text_between((0, 0), (0, 9)), "ab");
+    }
+
+    #[test]
+    fn cluster_sobrevive_a_historial_y_reflow() {
+        let mut g = Grid::new(6, 2);
+        let all: String = CLUSTERS_T.concat();
+        feed(&mut g, &format!("x{all}y\r\n1\r\n2\r\n3\r\n"));
+        // todo salió por arriba al historial (la selección copia historial + pantalla)
+        let h = g.history.len();
+        assert!(h >= 3, "history = {h}");
+        let todo = g.text_between((0, 0), (h + 1, 5)).trim_end().to_string();
+        assert_eq!(todo, format!("x{all}y\n1\n2\n3"));
+        for cols in [4, 9, 20, 6] {
+            g.resize(cols, 2);
+            g.norm();
+            let todo = g.text_between((0, 0), (g.history.len() + 1, cols - 1)).trim_end().to_string();
+            assert_eq!(todo, format!("x{all}y\n1\n2\n3"), "cols = {cols}");
+        }
     }
 }
 
