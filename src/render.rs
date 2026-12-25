@@ -14,13 +14,16 @@ struct Glyph {
     falta: bool, // ninguna fuente la tiene (es la caja hueca)
 }
 
-// Fuentes de respaldo del sistema (símbolos, luego CJK). Las que no existan se saltan.
+// Fuentes de respaldo del sistema (Menlo, símbolos, luego CJK). Las que no existan se saltan.
+// Menlo va primero: con SF Mono de principal faltan ❯ ✻ ✔ (el prompt y los spinners de Claude Code); ⏵ ⏸ ⏺ solo están en STIX.
 // Los emoji a color no pasan por aquí: los dibuja CoreText (emoji.rs) y quedan en `emojis`.
-const RESPALDO: [(&str, u32); 4] = [
+const RESPALDO: [(&str, u32); 6] = [
+    ("/System/Library/Fonts/Menlo.ttc", 0),
     ("/System/Library/Fonts/Apple Symbols.ttf", 0),
     ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
     ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
     ("/System/Library/Fonts/CJKSymbolsFallback.ttc", 0),
+    ("/System/Library/Fonts/Supplemental/STIXTwoMath.otf", 0),
 ];
 
 // fontdue + los bytes de la fuente, para consultar el cmap Unicode con ttf-parser.
@@ -787,6 +790,18 @@ mod tests {
         f.set_px(28.0);
         assert_eq!(f.ch, (nat as f32 * 1.5).round() as usize);
         assert_eq!(f.ly, (f.ch - nat) / 2);
+    }
+
+    #[test]
+    fn simbolos_de_claude_code_con_sf_mono() {
+        let sf = "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SF-Mono-Regular.otf";
+        if !std::path::Path::new(sf).exists() {
+            return;
+        }
+        let mut f = Font::new(sf, 0, 28.0);
+        for c in "❯⏵⏸⏺✻✔⎿".chars() {
+            assert!(!f.falta(c), "sin glifo para {c}");
+        }
     }
 
     #[test]
