@@ -37,7 +37,7 @@ Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios):
     # background = #1e1e1e    # tema: fondo
     # foreground = #d4d4d4    # tema: texto
     # dim_inactive = 0.4      # 0–1: apaga el texto de los paneles sin foco (0 = desactivado)
-    # accent = #7c7cf0        # color de acento (pestaña activa, fila elegida en la paleta)
+    # accent = #8aa4ff        # color de acento (pestaña activa, fila elegida en la paleta)
     # status_line = true      # línea de estado abajo: git, carpeta, código de salida y hora
     # color0 = #000000        # … color15: paleta ANSI (0–7 normales, 8–15 brillantes)
 
@@ -75,6 +75,12 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 - Clic en la barra o `Cmd+clic` en un bloque: selecciona su salida.
 - `Cmd+Shift+C`: copia la salida del último comando.
 
+## Resaltado de la línea de comandos
+
+Lo que escribes en el prompt se colorea al dibujar (solo zsh con la integración): la palabra en posición de comando (la primera, o tras `|`, `&&`, `||`, `;`, `(`, `sudo`, `time`…) sale **verde** si existe (ejecutable del PATH, builtin, alias, función, palabra reservada) y **roja subrayada** si no (un typo como `sl` o `gti`). Las asignaciones `VAR=x` y `2>&1` no cuentan; palabras con comillas, `$`, glob o `/` no se juzgan. Solo toca texto de color por defecto (si instalas zsh-syntax-highlighting manda él), y no en pantalla alterna ni cuando el comando ya se ejecutó.
+
+El shell manda los nombres con `OSC 6973;cmds;<n1> <n2> …` (~20 KB; se reenvía solo si cambia la cantidad de alias/funciones/comandos; un comando "not found" hace `rehash`). Config: `command_highlight = true|false`, `command_ok = #rrggbb`, `command_typo = #rrggbb`.
+
 ## Pestañas
 
 - `Cmd+T`: pestaña nueva · `Cmd+W`: cierra el panel con foco (la pestaña si era el único; la app si era la última).
@@ -86,6 +92,18 @@ zsh se integra solo (ZDOTDIR apunta a `shell/zsh/.zshenv`, que carga tus archivo
 
 - `Cmd+←/→`: inicio/fin de línea · `Option+←/→`: palabra · `Cmd+Backspace`: borrar hasta el inicio · clic en el comando: mueve el cursor ahí.
 - `Cmd+P`: paleta (acciones, comandos de la sesión y `~/.zsh_history`). `Enter` escribe el comando sin correrlo, `Cmd+Enter` lo corre, `Esc` cierra.
+
+## Lanzador de proyectos
+- **⌘O** lista los proyectos git de `projects_dir` (un nivel de profundidad; rama leída de `.git/HEAD`, sin subprocesos). Los abiertos hace poco van primero. **Enter** abre una pestaña nueva en esa carpeta; **⌘Enter** abre un panel al lado en la pestaña actual (sin disposición). Los recientes se guardan en `~/.config/terminal/projects/recent` (`ruta<TAB>unix_ts`, últimos 50).
+- Paleta → **Save project layout** guarda la disposición de la pestaña actual en `~/.config/terminal/projects/<proyecto>.layout` (proyecto = raíz git del panel con foco). Por panel se guarda el último comando terminado (OSC 133); si no hubo ninguno queda vacío y puedes editar el archivo a mano.
+- Formato (una línea por panel, `#` comentarios; solo se lee de `~/.config/terminal/projects/`, nunca de un repo):
+  ```
+  # conceptShell layout
+  pane: npm run dev
+  split right 0.5 of 1: cargo test
+  split down 0.5 of 2: tail -f log.txt
+  ```
+  Los paneles se numeran 1, 2, 3… por orden de línea. `split <right|down> <ratio> [of N]: <comando>` parte el panel N (por defecto el último creado); el panel nuevo queda a la derecha / abajo y el ratio (0.1–0.9) es la parte para el panel N. Al abrir el proyecto se escribe cada comando + Enter en su panel.
 
 ## Divisiones
 

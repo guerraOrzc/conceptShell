@@ -1,5 +1,7 @@
-// Notificaciones del sistema vía osascript, sin dependencias. Título y cuerpo vienen de la salida de programas (frontera de confianza):
-// nunca se pegan dentro del texto AppleScript, viajan como argumentos (`argv`), así no hay nada que escapar ni inyectar.
+// Notificaciones del sistema. Desde el .app: UNUserNotificationCenter, las publica conceptShell y al pulsarlas macOS activa la app.
+// Sin bundle (cargo run) o si falla: osascript (las atribuye a Script Editor; pulsarlas no vuelve aquí).
+// Título y cuerpo vienen de la salida de programas (frontera de confianza): nunca se pegan dentro del texto AppleScript,
+// viajan como argumentos (`argv`), así no hay nada que escapar ni inyectar.
 use crate::layout::PaneId;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -21,6 +23,41 @@ fn args(title: &str, body: &str) -> Command {
     c
 }
 
+// Notificación nativa. false = no hay bundle (o no se pudo): el llamante usa osascript.
+// shortcut: sin delegado, pulsar la notificación solo activa la app (no enfoca el panel); upgrade: UNUserNotificationCenterDelegate con userInfo.
+fn nativa(title: &str, body: &str) -> bool {
+    use block2::RcBlock;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::*;
+    unsafe {
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            return false;
+        }
+        let centro = UNUserNotificationCenter::currentNotificationCenter();
+        // idempotente: macOS pregunta solo la primera vez
+        let auth = RcBlock::new(|ok: Bool, e: *mut NSError| {
+            if !ok.as_bool() {
+                eprintln!("notify: permiso de notificaciones denegado o fallido ({})", if e.is_null() { "sin error".into() } else { (*e).localizedDescription().to_string() });
+            }
+        });
+        centro.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::UNAuthorizationOptionAlert | UNAuthorizationOptions::UNAuthorizationOptionSound, &auth);
+        let c = UNMutableNotificationContent::new();
+        c.setTitle(&NSString::from_str(&limpiar(title)));
+        c.setBody(&NSString::from_str(&limpiar(body)));
+        c.setSound(Some(&UNNotificationSound::defaultSound()));
+        let id = NSString::from_str(&format!("cs-{:?}", Instant::now()));
+        let req = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &c, None);
+        let hecho = RcBlock::new(|e: *mut NSError| {
+            if !e.is_null() {
+                eprintln!("notify: UNUserNotificationCenter: {}", (*e).localizedDescription());
+            }
+        });
+        centro.addNotificationRequest_withCompletionHandler(&req, Some(&hecho));
+    }
+    true
+}
+
 #[derive(Default)]
 pub struct Notifier {
     ultima: HashMap<PaneId, Instant>,
@@ -36,13 +73,17 @@ impl Notifier {
     }
 
     // Manda la notificación desde un hilo (osascript tarda); false si el límite de ritmo la descartó.
-    #[allow(dead_code)] // todavía no se llama desde ningún sitio (paso 0)
     pub fn notify(&mut self, id: PaneId, title: &str, body: &str) -> bool {
         let ok = self.permitir(id, Instant::now());
-        if ok {
+        if ok && !nativa(title, body) {
             let mut c = args(title, body);
             std::thread::spawn(move || {
-                let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+                // un fallo de osascript no debe perderse en silencio: queda en stderr (el aviso dentro de la app sigue saliendo)
+                match c.stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+                    Ok(o) if !o.status.success() => eprintln!("notify: osascript {}: {}", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+                    Err(e) => eprintln!("notify: no se pudo lanzar osascript: {e}"),
+                    _ => {}
+                }
             });
         }
         ok

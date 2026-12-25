@@ -277,7 +277,7 @@ impl App {
                 let (x, y) = (x as usize, y as usize);
                 if x < l.x || x >= l.x + l.w || y < l.y || y >= l.y + l.h {
                     self.cerrar_paleta(); // clic fuera
-                } else if y >= l.items_y {
+                } else if y >= l.items_y && y < l.items_y + l.vis * l.rh {
                     let i = self.palette.scroll + (y - l.items_y) / l.rh;
                     if let Out::Run(it, _) = self.palette.elegido(i, false) {
                         self.paleta_ejecutar(el, it, false);

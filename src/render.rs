@@ -59,11 +59,13 @@ pub struct Font {
     pub line_height: f32, // multiplicador del alto natural de la línea (config `line_height`)
     pub pad: usize, // margen en píxeles alrededor de la grilla
     pub gap: usize, // separación entre la barra de bloques y la primera columna de texto
+    pub escala: f64, // factor de escala de la ventana (px físicos por px lógico)
     pub radio: usize, // radio de las esquinas de paleta / paneles flotantes, en píxeles físicos
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
     pub accent: u32, // color de acento (pestaña activa, selección de paleta, divisor resaltado)
     clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
     emojis: HashMap<(char, usize), Option<Vec<u8>>>, // RGBA por (emoji, celdas de ancho); None = CoreText no lo tiene
+    pub hl: crate::highlight::Highlighter, // resaltado de palabras clave (al dibujar)
     cache: HashMap<char, Glyph>, // rasterizar es caro: lo hacemos una vez por letra (así también se recuerda qué fuente la sirvió)
 }
 
@@ -78,7 +80,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, radio: 0, bg: crate::grid::BG, accent: 0x7c7cf0, clip: None, emojis: HashMap::new(), cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, escala: 1.0, radio: 0, bg: crate::grid::BG, accent: 0x8aa4ff, clip: None, emojis: HashMap::new(), hl: crate::highlight::Highlighter::new(), cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -129,10 +131,21 @@ impl Font {
             }
         }
         self.clip = Some(rect);
+        let dfg = grid.default_fg();
+        let cmdline = if grid.view == 0 { self.hl.cmdline(grid) } else { Vec::new() }; // lo que escribes en el prompt vivo: comando conocido / typo
         for y in 0..grid.rows {
+            let spans = if self.hl.activo(grid) { self.hl.fila(grid, y) } else { Vec::new() };
             for x in 0..grid.cols {
                 let cell = grid.cell_at(x, y);
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
+                let mut subrayado = cell.attrs & UNDERLINE != 0;
+                if fg == dfg && !cmdline.is_empty() && !(grid.cursor_visible && (x, y) == (grid.cx, grid.cy)) && !grid.is_selected(grid.abs_line(y), x) && let Some((c, u)) = crate::highlight::tramo_en(&cmdline, grid.abs_line(y), x) {
+                    (fg, subrayado) = (c, subrayado || u);
+                }
+                // palabras clave: solo el color por defecto, y no bajo la selección ni el cursor (ganan ellos)
+                if fg == dfg && !spans.is_empty() && !(grid.view == 0 && grid.cursor_visible && (x, y) == (grid.cx, grid.cy)) && !grid.is_selected(grid.abs_line(y), x) {
+                    fg = crate::highlight::color_en(&spans, x).unwrap_or(fg);
+                }
                 // negrita = variante brillante de los colores 0-7
                 if let (true, Some(i)) = (cell.attrs & BOLD != 0, grid.pal[..8].iter().position(|&c| c == fg)) {
                     fg = grid.pal[i + 8];
@@ -148,7 +161,7 @@ impl Font {
                     (fg, bg) = (bg, fg); // selección: colores invertidos
                 }
                 if es_cursor && grid.focused && grid.blink_on {
-                    (fg, bg) = (bg, fg); // el cursor es la celda con colores invertidos
+                    (fg, bg) = (bg, self.accent); // el cursor es un bloque de acento con el texto en el color del fondo
                 }
                 if grid.dim > 0 {
                     fg = mezcla(fg, bg, grid.dim); // panel sin foco: texto hacia el fondo
@@ -184,10 +197,10 @@ impl Font {
                     // sin foco: cursor hueco (solo el borde de la celda)
                     for (i, row) in buf.chunks_mut(width).skip(oy).take(self.ch).enumerate() {
                         let Some(px) = row.get_mut(ox..(ox + self.cw).min(width)) else { continue };
-                        if i == 0 || i == self.ch - 1 { px.fill(fg) } else if let [a, .., b] = px { (*a, *b) = (fg, fg) }
+                        if i == 0 || i == self.ch - 1 { px.fill(self.accent) } else if let [a, .., b] = px { (*a, *b) = (self.accent, self.accent) }
                     }
                 }
-                if cell.attrs & UNDERLINE != 0 {
+                if subrayado {
                     // línea de 1px cerca del fondo de la celda
                     if let Some(px) = buf.get_mut((oy + self.ch - self.ly - 2) * width + ox..(oy + self.ch - self.ly - 2) * width + (ox + self.cw).min(width)) {
                         px.fill(fg);
@@ -203,9 +216,9 @@ impl Font {
     fn draw_blocks(&self, buf: &mut [u32], width: usize, rect: Rect, grid: &Grid) {
         let (top, pad) = (grid.abs_line(0), self.pad);
         let (rx1, ry1) = (rect.x + rect.w, rect.y + rect.h);
-        let (x1, last) = (rect.x + pad.saturating_sub(1), grid.last_line());
-        let x0 = x1.saturating_sub(3).max(rect.x);
-        let sep = mezcla(self.bg, 0xffffff, 9); // hairline sutil
+        let (x0, last) = (rect.x + pad, grid.last_line());
+        let x1 = x0 + ((3.0 * self.escala).round() as usize).max(1); // barra de 3 px lógicos, a la altura del margen
+        let sep = self.tonos().borde; // hairline sutil
         let mut pintar = |y: usize, x: std::ops::Range<usize>, c: u32| {
             let (a, z) = (x.start.min(rx1).min(width), x.end.min(rx1).min(width));
             if y >= ry1 || y < rect.y {
@@ -223,9 +236,9 @@ impl Font {
                 continue;
             }
             let color = match b.end.map(|_| b.exit) {
-                None | Some(None) => 0x565c66,
-                Some(Some(0)) => 0x2ea043,
-                Some(Some(_)) => 0xd13438,
+                None | Some(None) => 0x4a4f58,
+                Some(Some(0)) => 0x6fcf97,
+                Some(Some(_)) => 0xf26d78,
             };
             let (a, z) = (b.prompt.max(top), b.end.unwrap_or(last).min(top + grid.rows - 1));
             for abs in a..=z {
@@ -331,86 +344,133 @@ pub(crate) fn mezcla(a: u32, b: u32, t: u32) -> u32 {
     [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((a >> s) & 255) * (100 - t) + ((b >> s) & 255) * t) / 100) << s)
 }
 
+// Tonos del chrome derivados del fondo del tema (en el mockup "Ink": #16171a -> franja #0e0f11, línea #25272c, caja #1d1f24...).
+pub(crate) struct Tonos {
+    pub claro: bool,
+    pub chrome: u32, // franja de estado y huecos entre paneles
+    pub borde: u32,  // líneas finas (barra de pestañas, separadores de bloque)
+    pub caja: u32,   // fondo de paleta / paneles flotantes
+    pub anillo: u32, // borde de 1 px de la caja
+    pub sep: u32,    // separadores dentro de la caja
+    pub txt: u32,
+    pub tenue: u32, // etiquetas, texto secundario
+    pub pista: u32, // atajos y pistas a la derecha
+    pub sel: u32,   // fila elegida
+}
+
+// Una fila ya lista para pintar en paleta / launcher.
+pub(crate) struct FilaV<'a> {
+    pub tag: &'a str,
+    pub label: &'a str,
+    pub hint: &'a str,
+    pub marcas: &'a [usize], // posiciones (en caracteres) de la coincidencia, en acento
+    pub sel: bool,
+}
+
+// Medidas de paleta y launcher, en función del alto de celda (≈19 px lógicos): cabecera 2.5, fila 2, pie 1.5 celdas.
+pub(crate) fn lista_layout(cw: usize, ch: usize, w: usize, h: usize, n: usize, max_vis: usize) -> PalLayout {
+    let bw = (w * 483 / 1000).max(cw * 40).min(w);
+    let (rh, qh, pie, y) = (ch * 2, ch * 5 / 2, ch * 3 / 2, h * 3 / 20);
+    let vis = n.clamp(1, max_vis).min(h.saturating_sub(y + qh + pie) / rh).max(1);
+    PalLayout { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + pie, rh, items_y: y + qh, vis }
+}
+
 impl Font {
-    pub fn pal_layout(&self, w: usize, h: usize, n: usize) -> PalLayout {
-        let bw = (w * 6 / 10).max(self.cw * 30).min(w);
-        let (rh, y) = (self.ch + 6, h / 10);
-        let qh = rh + 6;
-        let vis = n.clamp(1, crate::palette::MAX_VIS).min(h.saturating_sub(y + qh) / rh).max(1);
-        PalLayout { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + 8, rh, items_y: y + qh, vis }
+    pub(crate) fn tonos(&self) -> Tonos {
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
+        let polo = if claro { 0 } else { 0xffffff };
+        let caja = mezcla(self.bg, polo, 4);
+        Tonos {
+            claro,
+            chrome: mezcla(self.bg, 0, if claro { 6 } else { 38 }),
+            borde: mezcla(self.bg, polo, 7),
+            caja,
+            anillo: mezcla(self.bg, polo, 13),
+            sep: mezcla(caja, polo, 7),
+            txt: mezcla(self.bg, polo, 83),
+            tenue: mezcla(self.bg, polo, 40),
+            pista: mezcla(self.bg, polo, 50),
+            sel: mezcla(caja, self.accent, 12),
+        }
     }
 
-    // Recuadro centrado arriba: consulta con cursor, resultados con coincidencias resaltadas y atajo a la derecha.
-    pub fn draw_palette(&mut self, buf: &mut [u32], width: usize, height: usize, p: &crate::palette::Palette) {
-        let l = self.pal_layout(width, height, p.filtered.len());
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275; // tema claro
-        let polo = if claro { 0 } else { 0xffffff };
-        let (caja, borde) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35));
-        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), self.accent);
-        let sel = mezcla(caja, acento, 22);
-        caja_redonda(buf, width, (l.x, l.y, l.w, l.h), self.radio, borde, caja);
-        let cols = (l.w.saturating_sub(24)) / self.cw;
-        // consulta
-        let ty = l.y + 3 + 3;
-        let q: Vec<char> = p.query.chars().collect();
-        let q = &q[q.len().saturating_sub(cols.saturating_sub(3))..];
-        let (mut x, tx) = (l.x + 12, l.x + 12);
-        for &c in q {
-            self.draw_glyph(buf, width, c, (x, ty, 1), (txt, caja));
-            x += self.cw;
+    pub fn pal_layout(&self, w: usize, h: usize, n: usize) -> PalLayout {
+        lista_layout(self.cw, self.ch, w, h, n, crate::palette::MAX_VIS)
+    }
+
+    // Oscurece toda la ventana (el "scrim" del mockup: rgba(8,9,11,.55)) bajo un recuadro flotante.
+    fn velo(&self, buf: &mut [u32], claro: bool) {
+        let (c, t) = if claro { (0x20222a, 35) } else { (0x08090b, 55) };
+        let k = |s: u32| ((c >> s) & 255) * t;
+        let (r, g, b) = (k(16), k(8), k(0));
+        for p in buf.iter_mut() {
+            *p = ((((*p >> 16) & 255) * (100 - t) + r) / 100) << 16 | ((((*p >> 8) & 255) * (100 - t) + g) / 100) << 8 | (((*p & 255) * (100 - t) + b) / 100);
         }
-        if q.is_empty() {
-            for (i, c) in "Type to search commands…".chars().enumerate() {
-                self.draw_glyph(buf, width, c, (tx + i * self.cw, ty, 1), (tenue, caja));
+    }
+
+    // Recuadro de lista del mockup (paleta ⌘P y launcher ⌘O): velo, caja redonda, cabecera "› consulta", filas con etiqueta,
+    // coincidencias en acento (negrita falsa: el glifo dos veces con 1 px de desfase) y pie con atajos.
+    // `cab` = (texto, es_marcador, con_cursor); `pie` = (atajos a la izquierda, texto a la derecha).
+    // shortcut: sin sombra suave (la CPU no la hace barata) y sin fuente proporcional/negrita real; subir si se añade una segunda fuente.
+    pub(crate) fn dibujar_lista(&mut self, buf: &mut [u32], width: usize, l: &PalLayout, cab: (&str, bool, bool), pie: (&str, &str), filas: &[FilaV]) {
+        let t = self.tonos();
+        self.velo(buf, t.claro);
+        caja_redonda(buf, width, (l.x, l.y, l.w, l.h), self.radio, t.anillo, t.caja);
+        let (cw, ch) = (self.cw, self.ch);
+        let (pl, qh) = (ch * 4 / 5, l.items_y - l.y); // margen lateral ≈16 px lógicos
+        let (tx, ty) = (l.x + pl, l.y + (qh - ch) / 2);
+        self.draw_glyph(buf, width, '›', (tx, ty, 1), (self.accent, t.caja));
+        let hx = tx + 2 * cw;
+        let texto: Vec<char> = cab.0.chars().collect();
+        let texto = &texto[texto.len().saturating_sub((l.w.saturating_sub(2 * pl) / cw).saturating_sub(3))..];
+        for (k, &c) in texto.iter().enumerate() {
+            self.draw_glyph(buf, width, c, (hx + k * cw, ty, 1), (if cab.1 { t.tenue } else { t.txt }, t.caja));
+        }
+        if cab.2 {
+            let cx = hx + if cab.1 { 0 } else { texto.len() * cw };
+            rect(buf, width, (cx, ty, ((1.5 * self.escala).round() as usize).max(1), ch), self.accent);
+        }
+        rect(buf, width, (l.x + 1, l.items_y - 1, l.w - 2, 1), t.sep);
+        let tagw = if filas.iter().any(|f| !f.tag.is_empty()) { 9 * cw } else { 0 };
+        if filas.is_empty() {
+            self.linea("No matches", buf, width, (tx, l.items_y + (l.rh - ch) / 2), (t.tenue, t.caja));
+        }
+        for (i, f) in filas.iter().enumerate() {
+            let y = l.items_y + i * l.rh;
+            let bg = if f.sel { t.sel } else { t.caja };
+            if f.sel {
+                rect(buf, width, (l.x + 1, y, l.w - 2, l.rh), bg);
             }
-        }
-        for row in buf.chunks_mut(width).skip(ty).take(self.ch) {
-            if let Some(px) = row.get_mut(x.min(width)..(x + 2).min(width)) {
-                px.fill(txt); // cursor
-            }
-        }
-        for row in buf.chunks_mut(width).skip(l.items_y - 3).take(1) {
-            if let Some(px) = row.get_mut((l.x + 1).min(width)..(l.x + l.w - 1).min(width)) {
-                px.fill(borde);
-            }
-        }
-        // resultados
-        if p.filtered.is_empty() {
-            for (i, c) in "No matches".chars().enumerate() {
-                self.draw_glyph(buf, width, c, (tx + i * self.cw, l.items_y + 3, 1), (tenue, caja));
-            }
-        }
-        for (fila, i) in (p.scroll..p.filtered.len()).take(l.vis).enumerate() {
-            let y = l.items_y + fila * l.rh;
-            let bg = if i == p.selected { sel } else { caja };
-            if i == p.selected {
-                let mut r2 = |x: usize, w: usize| {
-                    for row in buf.chunks_mut(width).skip(y).take(l.rh) {
-                        if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
-                            px.fill(bg);
-                        }
-                    }
-                };
-                r2(l.x + 1, l.w - 2);
-                // barra de acento a la izquierda de la fila elegida
-                for row in buf.chunks_mut(width).skip(y).take(l.rh) {
-                    if let Some(px) = row.get_mut((l.x + 1).min(width)..(l.x + 3).min(width)) {
-                        px.fill(acento);
-                    }
+            let ry = y + (l.rh - ch) / 2;
+            self.linea(&f.tag.to_uppercase(), buf, width, (tx, ry), (t.tenue, bg));
+            let max = (l.w.saturating_sub(2 * pl + tagw) / cw).saturating_sub(f.hint.chars().count() + 1);
+            for (k, c) in f.label.chars().take(max).enumerate() {
+                let (x, marca) = (tx + tagw + k * cw, f.marcas.contains(&k));
+                self.draw_glyph(buf, width, c, (x, ry, 1), (if marca { self.accent } else { t.txt }, bg));
+                if marca {
+                    self.draw_glyph(buf, width, c, (x + 1, ry, 1), (self.accent, bg));
                 }
             }
-            let it = p.item(i);
-            let hint: Vec<char> = it.hint.chars().collect();
-            let max = ((l.w.saturating_sub(24)) / self.cw).saturating_sub(hint.len() + 1);
-            for (k, c) in it.label.chars().take(max).enumerate() {
-                let fg = if p.filtered[i].1.contains(&k) { acento } else { txt };
-                self.draw_glyph(buf, width, c, (tx + k * self.cw, y + 3, 1), (fg, bg));
-            }
-            let hx = l.x + l.w - 12 - hint.len() * self.cw;
-            for (k, &c) in hint.iter().enumerate() {
-                self.draw_glyph(buf, width, c, (hx + k * self.cw, y + 3, 1), (tenue, bg));
-            }
+            let hint_x = (l.x + l.w).saturating_sub(pl + f.hint.chars().count() * cw);
+            self.linea(f.hint, buf, width, (hint_x, ry), (t.pista, bg));
         }
+        // pie: atajos
+        let (py, pie_h) = (l.y + l.h - ch * 3 / 2, ch * 3 / 2);
+        rect(buf, width, (l.x + 1, py, l.w - 2, 1), t.sep);
+        let fy = py + (pie_h - ch) / 2;
+        self.linea(pie.0, buf, width, (tx, fy), (t.tenue, t.caja));
+        self.linea(pie.1, buf, width, ((l.x + l.w).saturating_sub(pl + pie.1.chars().count() * cw), fy), (t.tenue, t.caja));
+    }
+
+    pub fn draw_palette(&mut self, buf: &mut [u32], width: usize, height: usize, p: &crate::palette::Palette) {
+        let l = self.pal_layout(width, height, p.filtered.len());
+        let items: Vec<_> = (p.scroll..p.filtered.len()).take(l.vis).map(|i| (i, p.item(i))).collect();
+        let filas: Vec<FilaV> = items
+            .iter()
+            .map(|(i, it)| FilaV { tag: if matches!(it.kind, crate::palette::Kind::Cmd) { "history" } else { "action" }, label: &it.label, hint: it.hint, marcas: &p.filtered[*i].1, sel: *i == p.selected })
+            .collect();
+        let cab = if p.query.is_empty() { ("Type to search commands…", true, true) } else { (p.query.as_str(), false, true) };
+        self.dibujar_lista(buf, width, &l, cab, ("↑↓ move   enter insert   ⌘enter run   esc close", "⌘P"), &filas);
     }
 }
 
@@ -423,15 +483,16 @@ impl Font {
         }
     }
 
+    fn linea(&mut self, t: &str, buf: &mut [u32], width: usize, pos: (usize, usize), colors: (u32, u32)) {
+        self.texto(buf, width, t, pos, usize::MAX, colors);
+    }
+
     // Panel de IA abajo (mismo estilo que la paleta): consulta, estado, respuesta con scroll y comando sugerido.
     pub fn draw_ai(&mut self, buf: &mut [u32], width: usize, height: usize, p: &mut crate::aipanel::Panel) {
         use crate::ai::{AiKind, AiStatus};
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
-        let polo = if claro { 0 } else { 0xffffff };
-        let (caja, borde) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35));
-        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), self.accent);
-        let sel = mezcla(caja, acento, 22);
-        let rojo = if claro { 0xcf222e } else { 0xff7b72 };
+        let t = self.tonos();
+        let (claro, caja, borde, txt, tenue, acento, sel) = (t.claro, t.caja, t.anillo, t.txt, t.tenue, self.accent, t.sel);
+        let rojo = if claro { 0xcf222e } else { 0xf26d78 };
         let rect = |buf: &mut [u32], x: usize, y: usize, w: usize, h: usize, c: u32| {
             for row in buf.chunks_mut(width).skip(y).take(h) {
                 if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
@@ -476,7 +537,7 @@ impl Font {
             AiStatus::Thinking => (format!("Thinking{pts}"), tenue),
             AiStatus::Idle if p.asked => (format!("Thinking{pts}"), tenue),
             AiStatus::Streaming => (format!("Streaming{pts}"), tenue),
-            AiStatus::NoKey => ("No credentials".to_string(), rojo),
+            AiStatus::NoKey => ("No API key".to_string(), rojo),
             AiStatus::Error(_) => ("Error".to_string(), rojo),
             AiStatus::Done if lineas.len() > vis => ("Done · ↑/↓ scroll".to_string(), tenue),
             _ => (String::new(), tenue),
@@ -570,76 +631,78 @@ impl Font {
     }
 
     // Barra de pestañas (franja 0..alto): sin traffic lights a la izquierda (`izq` px), etiquetas planas,
-    // la activa con texto claro y subrayado de acento, "×" en la activa o bajo el mouse y "+" al final.
-    pub fn draw_tabbar(&mut self, buf: &mut [u32], width: usize, (alto, izq): (usize, usize), titulos: &[String], activa: usize, hover: Option<usize>) {
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
-        let polo = if claro { 0 } else { 0xffffff };
-        let (borde, txt, tenue) = (mezcla(self.bg, polo, 10), mezcla(self.bg, polo, 92), mezcla(self.bg, polo, 45));
+    // la activa con texto claro y subrayado de acento a todo lo ancho de la pestaña, "×" en todas y "+" al final.
+    // shortcut: pestañas de ancho igual (no al del texto) y fuente monoespaciada; subir si tabbar::hit pasa a recibir los anchos.
+    pub fn draw_tabbar(&mut self, buf: &mut [u32], width: usize, (alto, izq): (usize, usize), (titulos, atencion): (&[String], &[bool]), activa: usize, hover: Option<usize>) {
+        let t = self.tonos();
+        let esc = self.escala;
+        let px = |v: f64| (v * esc).round() as usize;
         rect(buf, width, (0, 0, width, alto), self.bg);
         let tw = crate::tabbar::ancho_tab(width.saturating_sub(izq + crate::tabbar::MAS * self.cw), titulos.len(), self.cw);
         let ty = alto.saturating_sub(self.ch) / 2;
-        let grosor = (self.ch / 10).max(2);
-        for (i, t) in titulos.iter().enumerate() {
+        let (grosor, pad) = (px(2.0), px(14.0));
+        for (i, titulo) in titulos.iter().enumerate() {
             let x = izq + i * tw;
-            let fg = if i == activa { txt } else if hover == Some(i) { mezcla(self.bg, polo, 70) } else { tenue };
-            let max = (tw / self.cw).saturating_sub(crate::tabbar::CERRAR + 2);
-            let etiqueta = crate::tabbar::truncar(t, max);
-            let fin = self.texto_px(buf, width, &etiqueta, (x + self.cw, ty), (fg, self.bg));
+            let fg = if i == activa { t.txt } else if hover == Some(i) { mezcla(self.bg, if t.claro { 0 } else { 0xffffff }, 65) } else { t.tenue };
+            let punto = atencion.get(i).copied().unwrap_or(false); // la pestaña pidió atención (Claude terminó / pregunta)
+            let max = (tw.saturating_sub(pad + crate::tabbar::CERRAR * self.cw + px(8.0)) / self.cw).saturating_sub(usize::from(punto));
+            let etiqueta = crate::tabbar::truncar(titulo, max);
+            self.texto_px(buf, width, &etiqueta, (x + pad, ty), (fg, self.bg));
             if i == activa {
-                rect(buf, width, (x + self.cw, alto.saturating_sub(grosor + 1), fin - (x + self.cw), grosor), self.accent);
+                rect(buf, width, (x, alto.saturating_sub(grosor + 1), tw, grosor), self.accent);
             }
-            if i == activa || hover == Some(i) {
-                self.draw_glyph(buf, width, '×', (x + tw - crate::tabbar::CERRAR * self.cw, ty, 1), (fg, self.bg));
+            if punto {
+                self.draw_glyph(buf, width, '●', (x + tw - (crate::tabbar::CERRAR + 1) * self.cw, ty, 1), (0xe5c07b, self.bg));
             }
+            self.draw_glyph(buf, width, '×', (x + tw - crate::tabbar::CERRAR * self.cw, ty, 1), (t.tenue, self.bg));
         }
-        self.draw_glyph(buf, width, '+', (izq + titulos.len() * tw + self.cw, ty, 1), (tenue, self.bg));
-        rect(buf, width, (0, alto.saturating_sub(1), width, 1), borde); // línea inferior de la barra
+        self.draw_glyph(buf, width, '+', (izq + titulos.len() * tw + self.cw, ty, 1), (t.tenue, self.bg));
+        rect(buf, width, (0, alto.saturating_sub(1), width, 1), t.borde); // línea inferior de la barra
     }
 
-    // Línea de estado (franja y..y+alto): git y carpeta a la izquierda; código de salida y hora a la derecha.
+    // Línea de estado (franja y..y+alto, color de chrome): "⎇ rama", cambios y carpeta a la izquierda; salida y hora a la derecha.
     pub fn draw_status(&mut self, buf: &mut [u32], width: usize, (y, alto): (usize, usize), e: &Estado) {
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
-        let polo = if claro { 0 } else { 0xffffff };
-        let (borde, tenue) = (mezcla(self.bg, polo, 10), mezcla(self.bg, polo, 50));
-        let rojo = if claro { 0xcf222e } else { 0xff7b72 };
-        rect(buf, width, (0, y, width, alto), self.bg);
-        rect(buf, width, (0, y, width, 1), borde);
+        let t = self.tonos();
+        let esc = self.escala;
+        let px = |v: f64| (v * esc).round() as usize;
+        let (pad, sep) = (px(14.0), px(16.0)); // margen lateral y hueco entre segmentos, como en el mockup
+        let (claro, tenue) = (t.claro, t.tenue);
+        let rojo = if claro { 0xcf222e } else { 0xf26d78 };
+        rect(buf, width, (0, y, width, alto), t.chrome);
         let ty = y + alto.saturating_sub(self.ch) / 2;
         // derecha: hora y, a su izquierda, el código de salida
-        let mut der = width.saturating_sub(self.cw * 2 + self.pad);
-        let hx = der.saturating_sub(e.hora.chars().count() * self.cw);
-        self.texto_px(buf, width, e.hora, (hx, ty), (tenue, self.bg));
-        der = hx;
-        let mut limite = der;
+        let hx = (width.saturating_sub(pad)).saturating_sub(e.hora.chars().count() * self.cw);
+        self.texto_px(buf, width, e.hora, (hx, ty), (tenue, t.chrome));
+        let mut limite = hx;
         if let Some(c) = e.salida {
-            let t = if c == 0 { "ok".to_string() } else { format!("exit {c}") };
-            let x = der.saturating_sub((t.chars().count() + 3) * self.cw);
-            self.texto_px(buf, width, &t, (x, ty), (if c == 0 { tenue } else { rojo }, self.bg));
+            let s = if c == 0 { "ok".to_string() } else { format!("exit {c}") };
+            let x = hx.saturating_sub(sep + s.chars().count() * self.cw);
+            self.texto_px(buf, width, &s, (x, ty), (if c == 0 { tenue } else { rojo }, t.chrome));
             limite = x;
         }
         // izquierda: git (acento) y carpeta, recortada para no pisar lo de la derecha
-        let mut x = self.pad + self.cw;
-        let cabe = |x: usize, cw: usize| limite.saturating_sub(x + 2 * cw) / cw;
+        let mut x = pad;
+        let cabe = |x: usize, cw: usize| limite.saturating_sub(x + sep) / cw;
         // un aviso (config recargada o con errores) ocupa el sitio de git y carpeta
-        if let Some((t, error)) = e.aviso {
-            let t: String = t.chars().take(cabe(x, self.cw)).collect();
-            self.texto_px(buf, width, &t, (x, ty), (if error { rojo } else { self.accent }, self.bg));
+        if let Some((m, error)) = e.aviso {
+            let m: String = m.chars().take(cabe(x, self.cw)).collect();
+            self.texto_px(buf, width, &m, (x, ty), (if error { rojo } else { self.accent }, t.chrome));
             return;
         }
         if !e.git.is_empty() {
-            let g: String = e.git.chars().take(cabe(x, self.cw)).collect();
-            x = self.texto_px(buf, width, &g, (x, ty), (self.accent, self.bg));
-            let (amarillo, rojo_diff) = if claro { (0x986801, 0xcf222e) } else { (0xe5c07b, 0xe06c75) };
+            let g: String = format!("⎇ {}", e.git).chars().take(cabe(x, self.cw)).collect();
+            x = self.texto_px(buf, width, &g, (x, ty), (self.accent, t.chrome));
+            let (amarillo, rojo_diff) = if claro { (0x986801, 0xcf222e) } else { (0xe5c07b, 0xf26d78) };
             for (n, pref, c) in [(e.diff.0, '+', amarillo), (e.diff.1, '-', rojo_diff), (e.diff.2, '?', tenue)] {
                 if n > 0 {
-                    x = self.texto_px(buf, width, &format!(" {pref}{n}"), (x, ty), (c, self.bg));
+                    x = self.texto_px(buf, width, &format!(" {pref}{n}"), (x, ty), (c, t.chrome));
                 }
             }
-            x += 2 * self.cw;
+            x += sep;
         }
         let home = std::env::var("HOME").unwrap_or_default();
         let c = cwd_corto(e.cwd, &home, cabe(x, self.cw));
-        self.texto_px(buf, width, &c, (x, ty), (tenue, self.bg));
+        self.texto_px(buf, width, &c, (x, ty), (tenue, t.chrome));
     }
 }
 
@@ -665,19 +728,20 @@ mod tests {
         let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
         let (w, h) = (1200, 300);
         let mut buf = vec![0u32; w * h];
-        f.draw_tabbar(&mut buf, w, (70, 156), &["uno".into(), "dos".into()], 0, None);
+        f.draw_tabbar(&mut buf, w, (70, 156), (&["uno".into(), "dos".into()], &[false, true]), 0, None);
         assert!(buf[..156].iter().all(|&p| p == f.bg), "la zona de los semáforos queda vacía");
         assert!(buf[..70 * w].contains(&f.accent), "falta el subrayado de acento");
+        assert!(buf[..70 * w].contains(&0xe5c07b), "falta el punto de atención");
         let e = Estado { git: "main ↑1", diff: (12, 4, 2), cwd: "/tmp", salida: Some(2), hora: "12:34", aviso: None };
         f.draw_status(&mut buf, w, (h - 48, 48), &e);
         assert!(buf[(h - 48) * w..].iter().any(|&p| p == f.accent), "falta el texto git");
-        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xff7b72), "falta el código de salida en rojo");
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xf26d78), "falta el código de salida en rojo");
         assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xe5c07b), "falta el +N amarillo");
-        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xe06c75), "falta el -N rojo");
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xf26d78), "falta el -N rojo");
         // con aviso, el git desaparece y el texto sale en rojo
         let mut buf = vec![0u32; w * h];
         f.draw_status(&mut buf, w, (h - 48, 48), &Estado { aviso: Some(("unknown key `x`", true)), ..e });
-        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xff7b72) && !buf[(h - 48) * w..].iter().any(|&p| p == f.accent));
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xf26d78) && !buf[(h - 48) * w..].iter().any(|&p| p == f.accent));
     }
 
     #[test]
@@ -815,13 +879,12 @@ mod tests {
 }
 
 impl Font {
-    // Línea de 1 px centrada en el hueco de cada divisor; el que está bajo el mouse (o arrastrándose) se resalta.
+    // El hueco entre paneles se pinta entero del color de chrome (como el mockup); el divisor bajo el mouse (o arrastrándose) lleva una línea de acento de 2 px.
     pub fn draw_dividers(&self, buf: &mut [u32], width: usize, divs: &[(Vec<bool>, crate::layout::Dir, Rect)], hot: Option<&[bool]>) {
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
-        let polo = if claro { 0 } else { 0xffffff };
+        let t = self.tonos();
         for (ruta, dir, g) in divs {
             let es_hot = hot == Some(ruta.as_slice());
-            let (color, grosor) = if es_hot { (self.accent, 2) } else { (mezcla(self.bg, polo, 18), 1) };
+            let (color, grosor) = if es_hot { (self.accent, 2) } else { (t.chrome, usize::MAX) };
             let l = match dir {
                 crate::layout::Dir::Horizontal => Rect { x: g.x + g.w.saturating_sub(grosor) / 2, w: grosor.min(g.w), ..*g },
                 crate::layout::Dir::Vertical => Rect { y: g.y + g.h.saturating_sub(grosor) / 2, h: grosor.min(g.h), ..*g },

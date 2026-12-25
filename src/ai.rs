@@ -5,7 +5,7 @@ use crate::config::Config;
 use anthropic::{
     CallError, Client, ClientBuilder, OptionExt,
     beta::BetaRefusalFallbackMiddleware,
-    error::{ApiErrorKind, StreamError},
+    error::{ApiErrorKind, RequestError, StreamError},
     types::{
         beta::messages::{
             BetaEffortLevel, BetaFallbackParam, BetaJsonOutputFormat, BetaMessageParam, BetaOutputConfig, BetaStopReason,
@@ -297,6 +297,8 @@ fn err_text(x: &CallError) -> AiStatus {
             ApiErrorKind::PaymentRequired => e("API credit exhausted"),
             _ => e("the API returned an error"),
         },
+        // `Client::from_env()` se construye aunque no haya clave: el fallo llega aquí, en el primer pedido (MissingCredentials).
+        CallError::Request(RequestError::MissingCredentials { .. } | RequestError::Credentials(_)) => AiStatus::NoKey,
         CallError::Timeout(_) => e("request timed out"),
         CallError::Connection(_) => e("network error, check your connection"),
         _ => e("AI request failed"),
@@ -410,6 +412,16 @@ mod tests {
         let r = mock.last_request().json();
         assert_eq!(r["model"], "claude-opus-5-6");
         last.into_inner().unwrap()
+    }
+
+    // Sin clave `from_env()` igual construye el cliente; el error llega al pedir y debe ser NoKey (con instrucciones), no un genérico.
+    #[tokio::test]
+    async fn sin_credenciales_es_nokey() {
+        let client = build(Client::builder().http_client(MockHttpClient::new())).unwrap();
+        let req = AiRequest { kind: AiKind::Command, prompt: "x".into(), context: AiContext::default() };
+        let last = Mutex::new(AiState::default());
+        run(&client, &req, "claude-opus-5-6", "low", &|s| *last.lock().unwrap() = s).await;
+        assert_eq!(last.into_inner().unwrap().status, AiStatus::NoKey);
     }
 
     #[tokio::test]

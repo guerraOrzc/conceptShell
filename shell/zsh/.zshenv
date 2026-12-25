@@ -28,8 +28,19 @@ if [[ -o interactive && "$TERM_PROGRAM" == terminal && -z "${_ti_loaded-}" ]]; t
     local ret=$?
     printf '\e]133;A\a'
     _ti_osc7
+    [[ $ret == 127 ]] && rehash # comando no encontrado: quizá se acaba de instalar
+    _ti_cmds
     [[ "$PS1" == *$'\e]133;B\a'* ]] || PS1="${PS1}%{"$'\e]133;B\a'"%}"
     return $ret
+  }
+
+  # nombres de comandos para colorear lo que escribes (OSC 6973): alias, funciones (sin las `_` de completado),
+  # builtins, palabras reservadas y el hash de PATH. Solo se reenvía si cambió la cantidad (~20 KB; un `rehash` o un alias nuevo lo cambia).
+  _ti_cmds() {
+    local sig="${#aliases}:${#functions}:${#commands}"
+    [[ "$sig" == "$_ti_sig" ]] && return
+    _ti_sig=$sig
+    printf '\e]6973;cmds;%s\a' "${(j: :)${(k)aliases}} ${(j: :)${(k)functions:#_*}} ${(j: :)${(k)builtins}} ${(j: :)${(k)reswords}} ${(j: :)${(k)commands}}"
   }
 
   _ti_c() { _ti_ran=1; printf '\e]133;C\a' }

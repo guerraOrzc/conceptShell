@@ -28,6 +28,7 @@ pub struct Session {
     pub mouse: input::Mouse, // selección / arrastre / rueda de ESTE terminal
     pub git: Option<GitInfo>, // None = no es repo o aún no se sabe
     pub events: Vec<GridEvent>, // eventos del grid ya sacados; App::pump los atiende y los vacía
+    pub last_cmd: String, // último comando terminado (OSC 133 D) en este panel; "" si ninguno
     pub git_cwd: Option<String>, // carpeta (OSC 7) para la que se pidió el último git
 }
 
@@ -37,7 +38,7 @@ impl Session {
         let mut grid = Grid::new(cols, rows);
         grid.set_default_colors(colors.0, colors.1);
         let pty = pty::Pty::spawn(cols as u16, rows as u16, shell, cwd, proxy);
-        Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default(), git: None, events: Vec::new(), git_cwd: None }
+        Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default(), git: None, events: Vec::new(), last_cmd: String::new(), git_cwd: None }
     }
 
     // Saca y parsea UN trozo (hasta 16 KB) de la salida. Devuelve (bytes parseados, queda más por leer).
@@ -49,6 +50,13 @@ impl Session {
         if !self.grid.replies.is_empty() {
             self.pty.write(&self.grid.replies);
             self.grid.replies.clear();
+        }
+        for e in &self.grid.events {
+            if let GridEvent::CommandDone { cmd, .. } = e {
+                if !cmd.trim().is_empty() {
+                    self.last_cmd = cmd.trim().replace('\n', " ");
+                }
+            }
         }
         self.events.append(&mut self.grid.events);
         if exited && !self.exited {

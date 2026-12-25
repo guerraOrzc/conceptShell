@@ -16,6 +16,10 @@ regex = "1"
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
 libc = "0.2"
+block2 = "0.5"
+objc2 = "0.5"
+objc2-foundation = { version = "0.2", features = ["NSString", "NSBundle", "NSError"] }
+objc2-user-notifications = { version = "0.2", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
 ttf-parser = "0.25"
 unicode-width = "0.2"
 vte = "0.15.0"

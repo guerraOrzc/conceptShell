@@ -15,22 +15,34 @@ pub struct Config {
     pub ai_effort: String, // low|medium|high|xhigh|max
     pub ai_enabled: bool,
     pub highlights: Vec<(regex::Regex, u32)>, // `highlight = <regex> => #rrggbb`, clave repetible
+    pub command_highlight: bool,              // colorea lo que escribes: comando conocido vs. typo
+    pub command_ok: u32,
+    pub command_typo: u32,
+    pub highlight_defaults: bool,             // `highlight_defaults = false` apaga las reglas de fábrica
     pub projects_dir: String,                 // donde viven tus proyectos (lanzador)
+    pub claude_command: String,               // lo que se escribe en el panel de Claude (⌘⇧L)
     pub editor: Option<String>,               // por defecto $EDITOR
     pub accent: u32,        // color de acento (subrayado de la pestaña activa, selección de la paleta)
     pub status_line: bool,  // línea de estado abajo (git, carpeta, código de salida, hora)
 }
 
+impl Config {
+    // Colores (conocido, typo) del resaltado de la línea de comandos; None si está apagado.
+    pub fn cmd_colors(&self) -> Option<(u32, u32)> {
+        self.command_highlight.then_some((self.command_ok, self.command_typo))
+    }
+}
+
 impl Default for Config {
     fn default() -> Config {
         Config {
-            font_size: 16.0,
-            font_path: "/System/Library/Fonts/Menlo.ttc".into(),
+            font_size: 12.5,
+            font_path: "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SF-Mono-Regular.otf".into(),
             font_index: 0,
             shell: std::env::var("SHELL").unwrap_or("/bin/zsh".into()),
             cursor_blink: true,
-            padding: 12.0,
-            line_height: 1.2,
+            padding: 14.0,
+            line_height: 1.25,
             background: None,
             foreground: None,
             palette: crate::grid::COLORS,
@@ -39,9 +51,14 @@ impl Default for Config {
             ai_effort: "low".into(),
             ai_enabled: true,
             highlights: Vec::new(),
+            command_highlight: true,
+            command_ok: 0x98c379,
+            command_typo: 0xe06c75,
+            highlight_defaults: true,
             projects_dir: std::env::var("HOME").map_or("".into(), |h| format!("{h}/Desktop/dev")),
+            claude_command: "claude".into(),
             editor: std::env::var("EDITOR").ok().filter(|e| !e.is_empty()),
-            accent: 0x7c7cf0,
+            accent: 0x8aa4ff,
             status_line: true,
         }
     }
@@ -122,7 +139,12 @@ pub fn parse_avisos(text: &str) -> (Config, Vec<String>) {
                 c.highlights.push((re, col));
                 Some(())
             }).is_some(),
+            "command_highlight" => v.parse().ok().map(|b| c.command_highlight = b).is_some(),
+            "command_ok" => color(v).map(|x| c.command_ok = x).is_some(),
+            "command_typo" => color(v).map(|x| c.command_typo = x).is_some(),
+            "highlight_defaults" => v.parse().ok().map(|b| c.highlight_defaults = b).is_some(),
             "projects_dir" => !v.is_empty() && { c.projects_dir = expandir(v); true },
+            "claude_command" => !v.is_empty() && { c.claude_command = v.into(); true },
             "editor" => !v.is_empty() && { c.editor = Some(v.into()); true },
             _ => {
                 avisos.push(format!("unknown key `{k}`"));
@@ -173,7 +195,7 @@ mod tests {
     #[test]
     fn numero_malo_usa_defecto() {
         let c = parse("font_size = grande\nfont_index = -1");
-        assert_eq!((c.font_size, c.font_index), (16.0, 0));
+        assert_eq!((c.font_size, c.font_index), (12.5, 0));
     }
 
     #[test]
@@ -213,20 +235,20 @@ mod tests {
 
     #[test]
     fn padding() {
-        assert_eq!(parse("").padding, 12.0);
+        assert_eq!(parse("").padding, 14.0);
         assert_eq!(parse("padding = 20").padding, 20.0);
         assert_eq!(parse("padding = 0").padding, 0.0);
-        assert_eq!(parse("padding = -3").padding, 12.0);
-        assert_eq!(parse("padding = mucho").padding, 12.0);
+        assert_eq!(parse("padding = -3").padding, 14.0);
+        assert_eq!(parse("padding = mucho").padding, 14.0);
     }
 
     #[test]
     fn line_height() {
-        assert_eq!(parse("").line_height, 1.2);
+        assert_eq!(parse("").line_height, 1.25);
         assert_eq!(parse("line_height = 1.5").line_height, 1.5);
         assert_eq!(parse("line_height = 0.5").line_height, 1.0); // se recorta a 1.0–2.0
         assert_eq!(parse("line_height = 9").line_height, 2.0);
-        assert_eq!(parse("line_height = alto").line_height, 1.2);
+        assert_eq!(parse("line_height = alto").line_height, 1.25);
     }
 
     #[test]
@@ -249,10 +271,10 @@ mod tests {
     #[test]
     fn acento_y_linea_de_estado() {
         let c = parse("");
-        assert_eq!((c.accent, c.status_line), (0x7c7cf0, true));
+        assert_eq!((c.accent, c.status_line), (0x8aa4ff, true));
         let c = parse("accent = #112233\nstatus_line = false");
         assert_eq!((c.accent, c.status_line), (0x112233, false));
-        assert_eq!(parse("accent = azul").accent, 0x7c7cf0);
+        assert_eq!(parse("accent = azul").accent, 0x8aa4ff);
     }
 
     #[test]
@@ -273,6 +295,7 @@ mod tests {
         assert!(c.highlights[0].0.is_match("a TODO b") && !c.highlights[0].0.is_match("TODOS"));
         assert_eq!(c.highlights[2].0.as_str(), "a => b"); // se parte en el ÚLTIMO " => "
         assert!(parse("").highlights.is_empty());
+        assert!(parse("").highlight_defaults && !parse("highlight_defaults = false").highlight_defaults);
         let c = parse("projects_dir = /tmp/p\neditor = code");
         assert_eq!((c.projects_dir.as_str(), c.editor.as_deref()), ("/tmp/p", Some("code")));
         let home = std::env::var("HOME").unwrap();

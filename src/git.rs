@@ -111,11 +111,11 @@ impl App {
     }
 
     // Tras parsear salida del panel: carpeta nueva (OSC 7) o comando terminado (OSC 133 D) -> refresca git; el resto de eventos se descarta
-    // (aquí se engancharán campana, notificaciones y los paquetes que usen `Session.events`).
+    // (campana y notificaciones se pasan a `claude_eventos`).
     pub fn sesion_eventos(&mut self, id: PaneId) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let hecho = s.events.iter().any(|e| matches!(e, crate::grid::GridEvent::CommandDone { .. }));
-        s.events.clear();
+        let evs = std::mem::take(&mut s.events);
         let nueva = s.git_cwd != s.grid.cwd;
         if nueva {
             s.git_cwd = s.grid.cwd.clone();
@@ -123,6 +123,7 @@ impl App {
         if hecho || nueva {
             self.git_pedir(id);
         }
+        self.claude_eventos(id, evs); // campana / OSC 9 / 777 (claude.rs)
     }
 
     // Guarda en cada sesión lo que terminaron los hilos de fondo (se llama desde pump, justo antes de dibujar).

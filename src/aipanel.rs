@@ -6,7 +6,7 @@ use std::time::Instant;
 use winit::event::{MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key, NamedKey};
 
-pub const AYUDA_SIN_CLAVE: &str = "No credentials. Use `ant auth login` (or set ANTHROPIC_API_KEY), or store a key in the Keychain: security add-generic-password -s terminal-claude -a api -w";
+pub const AYUDA_SIN_CLAVE: &str = "No API key: run `ant auth login`, or set ANTHROPIC_API_KEY, or add it to the Keychain: security add-generic-password -s terminal-claude -a api -w";
 const COLA: usize = 4000; // máximo de caracteres de salida que se mandan (el final)
 
 pub struct Panel {

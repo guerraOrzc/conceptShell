@@ -2779,12 +2779,16 @@ name = "terminal"
 version = "0.1.0"
 dependencies = [
  "anthropic",
+ "block2 0.5.1",
  "bytemuck",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "core-text",
  "fontdue",
  "libc",
+ "objc2 0.5.3",
+ "objc2-foundation 0.2.2",
+ "objc2-user-notifications",
  "pollster",
  "portable-pty",
  "regex",

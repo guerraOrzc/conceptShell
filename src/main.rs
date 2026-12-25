@@ -1,4 +1,7 @@
 mod ai;
+mod claude;
+mod highlight;
+mod projects;
 mod aipanel;
 mod bg;
 mod config;
@@ -32,11 +35,11 @@ use winit::window::{Window, WindowId};
 use std::time::{Duration, Instant};
 use winit::event_loop::ControlFlow;
 
-const GAP_LOGICO: f64 = 6.0; // hueco entre la barra de bloques y la primera columna, px lógicos
-const RADIO_LOGICO: f64 = 8.0; // esquinas de la paleta y los paneles flotantes, px lógicos
-const BARRA_LOGICA: f64 = 36.0; // alto de la barra de pestañas en px lógicos
-const ESTADO_LOGICO: f64 = 24.0; // alto de la línea de estado
-const SEMAFOROS_LOGICOS: f64 = 78.0; // ancho que dejan los semáforos de macOS a la izquierda de la barra
+const GAP_LOGICO: f64 = 13.0; // barra de bloques (3) + hueco (10) antes de la primera columna, px lógicos
+const RADIO_LOGICO: f64 = 12.0; // esquinas de la paleta y los paneles flotantes, px lógicos
+const BARRA_LOGICA: f64 = 38.0; // alto de la barra de pestañas en px lógicos
+const ESTADO_LOGICO: f64 = 26.0; // alto de la línea de estado
+const SEMAFOROS_LOGICOS: f64 = 68.0; // ancho que dejan los semáforos de macOS a la izquierda de la barra
 const BLINK: Duration = Duration::from_millis(530);
 // Tiempo máximo parseando antes de dibujar un frame.
 const BUDGET: Duration = Duration::from_millis(8);
@@ -87,9 +90,11 @@ struct App {
     ai_panel: aipanel::Panel,
     ai_tick: Instant, // próximo redibujo para animar "Thinking…"
     git: git::Refresh,       // `git status` de fondo por panel
+    proyectos: Vec<std::path::PathBuf>, // rutas del lanzador, alineadas con las filas del overlay "proyectos"
     overlay: overlay::Overlay, // popup genérico de lista (lanzador, historial…)
     cfg_mtime: Option<std::time::SystemTime>, // fecha del config cuando se cargó: al volver el foco, si cambió se recarga
     aviso: Option<(String, bool, Instant)>,   // mensaje temporal de la línea de estado: texto, ¿error?, hasta cuándo
+    claude: claude::Claude,                   // panel de Claude Code, paneles que piden atención y notificador
     avisos_ini: Vec<String>,                  // avisos del config de arranque, se muestran cuando ya hay ventana
 }
 
@@ -182,10 +187,13 @@ impl App {
         r.font.line_height = self.cfg.line_height;
         r.font.bg = self.cfg.background.unwrap_or(grid::BG);
         r.font.accent = self.cfg.accent;
+        r.font.hl.configurar(&self.cfg.highlights, self.cfg.highlight_defaults);
+        r.font.hl.cmd = self.cfg.cmd_colors();
         r.font.set_px(self.size * scale as f32);
         r.font.pad = (self.cfg.padding as f64 * scale).round() as usize;
         r.font.gap = (GAP_LOGICO * scale).round() as usize;
         r.font.radio = (RADIO_LOGICO * scale).round() as usize;
+        r.font.escala = scale;
         self.relayout();
         self.redraw();
     }
@@ -256,6 +264,7 @@ impl App {
             self.relayout();
         }
         self.reset_blink();
+        self.claude.atencion.remove(&self.foco()); // ya lo miras
         self.actualizar_titulo();
         self.git_pedir(self.foco());
         self.redraw();
@@ -289,6 +298,7 @@ impl App {
             }
         }
         self.sessions.remove(&id);
+        self.claude.cerrado(id);
         if self.drag_pane == Some(id) {
             self.drag_pane = None;
         }
@@ -302,6 +312,11 @@ impl App {
 
     // Hook: parte el panel con foco en dos (el nuevo va a la derecha o abajo) y le da el foco.
     pub fn split_focused(&mut self, dir: Dir) {
+        self.split_cwd(dir, None);
+    }
+
+    // Como split_focused, pero el panel nuevo puede nacer en otra carpeta (lanzador de proyectos).
+    pub fn split_cwd(&mut self, dir: Dir, cwd: Option<std::path::PathBuf>) {
         let Some(area) = self.area() else { return };
         if self.zoom.take().is_some() {
             self.relayout(); // los rectángulos de abajo se calculan con la disposición normal
@@ -310,7 +325,7 @@ impl App {
         let Some(id) = layout::split(&mut self.tabs[self.active], foco, dir) else { return };
         // el shell nace ya con el tamaño que le toca (así no recibe un resize al arrancar)
         let rect = layout::rects(&self.tabs[self.active].root, area).into_iter().find(|p| p.0 == id).map_or(area, |p| p.1);
-        let cwd = self.sessions.get(&foco).and_then(|s| s.cwd());
+        let cwd = cwd.or_else(|| self.sessions.get(&foco).and_then(|s| s.cwd()));
         let Some(s) = self.crear_sesion(rect, cwd) else { return };
         self.sessions.insert(id, s);
         self.relayout();
@@ -452,6 +467,7 @@ impl App {
             }
         }
         self.git_recoger();
+        self.claude_listo();
         self.actualizar_titulo();
         dbg(format_args!("pump bytes={total} dur={:?}", t_ev.elapsed()));
     }
@@ -493,8 +509,11 @@ impl ApplicationHandler<()> for App {
         font.pad = (self.cfg.padding as f64 * self.scale).round() as usize;
         font.gap = (GAP_LOGICO * self.scale).round() as usize;
         font.radio = (RADIO_LOGICO * self.scale).round() as usize;
+        font.escala = self.scale;
         font.bg = self.cfg.background.unwrap_or(grid::BG);
         font.accent = self.cfg.accent;
+        font.hl.configurar(&self.cfg.highlights, self.cfg.highlight_defaults);
+        font.hl.cmd = self.cfg.cmd_colors();
         self.ready = Some(Ready { window, gpu, font });
         if self.tabs.is_empty() {
             self.new_tab();
@@ -531,6 +550,13 @@ impl ApplicationHandler<()> for App {
                 self.redraw();
             }
             next = Some(next.map_or(self.ai_tick, |n| n.min(self.ai_tick)));
+        }
+        // `claude` esperando al shell: un despertar al vencer la espera (si antes llega el prompt, `pump` lo atiende)
+        if let Some((_, hasta)) = self.claude.pendiente {
+            if Instant::now() >= hasta {
+                self.redraw();
+            }
+            next = Some(next.map_or(hasta, |n| n.min(hasta)));
         }
         // el aviso caduca: un despertar justo al vencer
         if let Some((_, _, hasta)) = &self.aviso {
@@ -588,6 +614,7 @@ impl ApplicationHandler<()> for App {
                 if f {
                     self.recargar_config(false); // editaste el config en otro programa y volviste
                     self.git_pedir(self.foco());
+                    self.claude.atencion.remove(&self.foco());
                 }
                 self.reset_blink();
                 self.redraw();
@@ -651,7 +678,7 @@ impl ApplicationHandler<()> for App {
                     s.grid.dim = if paneles.len() > 1 && win_focus && id != foco { (dim * 100.0).round() as u32 } else { 0 };
                     r.font.draw(&mut r.gpu.buf, size.width as usize, rect, &s.grid);
                 }
-                let titulos: Vec<String> = self.tabs.iter().map(|t| self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo())).collect();
+                let titulos: Vec<String> = self.tabs.iter().map(|t| if self.claude.pane == Some(t.focus) { "✦ Claude".into() } else { self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo()) }).collect();
                 let izq = (SEMAFOROS_LOGICOS * self.scale).round() as usize;
                 let hover = (self.mouse_pos.1 < self.tab_bar_height as f64)
                     .then(|| match tabbar::hit(self.mouse_pos.0, size.width as usize, titulos.len(), r.font.cw, izq) {
@@ -659,9 +686,10 @@ impl ApplicationHandler<()> for App {
                         tabbar::Hit::Nuevo | tabbar::Hit::Vacio => None,
                     })
                     .flatten();
-                r.font.draw_tabbar(&mut r.gpu.buf, size.width as usize, (self.tab_bar_height, izq), &titulos, self.active, hover);
+                let atencion: Vec<bool> = self.tabs.iter().map(|t| t.panes().iter().any(|p| self.claude.atencion.contains(p))).collect();
+                r.font.draw_tabbar(&mut r.gpu.buf, size.width as usize, (self.tab_bar_height, izq), (&titulos, &atencion), self.active, hover);
                 let mut sig = std::hash::DefaultHasher::new();
-                std::hash::Hash::hash(&(&titulos, self.active, hover, size.width, size.height, self.win_focus), &mut sig);
+                std::hash::Hash::hash(&(&titulos, &atencion, self.active, hover, size.width, size.height, self.win_focus), &mut sig);
                 if self.status_height > 0 {
                     let s = &self.sessions[&foco];
                     let git = s.git.as_ref().map(render::git_texto).unwrap_or_default();
@@ -735,6 +763,7 @@ fn main() {
         ai_panel: Default::default(),
         ai_tick: Instant::now(),
         git: git::Refresh::new(event_loop.create_proxy()),
+        proyectos: Vec::new(),
         overlay: Default::default(),
         cfg_mtime: config::mtime(),
         aviso: None,
@@ -751,6 +780,7 @@ fn main() {
         chrome_sig: 0,
         minuto: 0,
         win_focus: true,
+        claude: Default::default(),
         drag_pane: None,
         drag_div: None,
         hot_div: None,

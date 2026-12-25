@@ -2,7 +2,7 @@
 // y reciben la elección en `App::overlay_elegido`. Mismo look que la paleta. Cerrado NO toca ningún evento.
 use crate::App;
 use crate::palette::{Act, fuzzy};
-use crate::render::{Font, caja_redonda, mezcla};
+use crate::render::{Font, FilaV};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key, NamedKey};
 
@@ -28,15 +28,7 @@ pub struct Overlay {
     pub scroll: usize,
 }
 
-pub struct Geom {
-    pub x: usize,
-    pub y: usize,
-    pub w: usize,
-    pub h: usize,
-    pub rh: usize,
-    pub items_y: usize,
-    pub vis: usize,
-}
+pub type Geom = crate::render::PalLayout;
 
 impl Overlay {
     pub fn abrir(&mut self, id: &'static str, title: &str, items: Vec<Fila>, filtro: bool) {
@@ -99,18 +91,14 @@ impl Overlay {
     }
 
     pub fn geom(&self, cw: usize, ch: usize, w: usize, h: usize) -> Geom {
-        let bw = (w * 6 / 10).max(cw * 30).min(w);
-        let (rh, y) = (ch + 6, h / 10);
-        let qh = rh + 6;
-        let vis = self.shown.len().clamp(1, MAX_VIS).min(h.saturating_sub(y + qh) / rh).max(1);
-        Geom { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + 8, rh, items_y: y + qh, vis }
+        crate::render::lista_layout(cw, ch, w, h, self.shown.len(), MAX_VIS)
     }
 
     // Clic en (x, y) px: fuera del recuadro cierra; sobre una fila la elige.
     pub fn clic(&self, g: &Geom, x: usize, y: usize) -> Out {
         if x < g.x || x >= g.x + g.w || y < g.y || y >= g.y + g.h {
             Out::Close
-        } else if y >= g.items_y {
+        } else if y >= g.items_y && y < g.items_y + g.vis * g.rh {
             self.elegir(self.scroll + (y - g.items_y) / g.rh, false)
         } else {
             Out::None
@@ -118,61 +106,23 @@ impl Overlay {
     }
 }
 
-fn rect(buf: &mut [u32], width: usize, (x, y, w, h): (usize, usize, usize, usize), c: u32) {
-    for row in buf.chunks_mut(width).skip(y).take(h) {
-        if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
-            px.fill(c);
-        }
-    }
-}
-
 impl Font {
     pub fn draw_overlay(&mut self, buf: &mut [u32], width: usize, height: usize, o: &Overlay) {
         let g = o.geom(self.cw, self.ch, width, height);
-        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
-        let polo = if claro { 0 } else { 0xffffff };
-        let (caja, borde) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35));
-        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), self.accent);
-        caja_redonda(buf, width, (g.x, g.y, g.w, g.h), self.radio, borde, caja);
-        let (tx, ty) = (g.x + 12, g.y + 6);
-        let cols = g.w.saturating_sub(24) / self.cw;
-        let (cabecera, color) = match (o.filtro, o.query.is_empty()) {
-            (true, false) => (o.query.clone(), txt),
-            (true, true) => (format!("{}…", o.title), tenue),
-            _ => (o.title.clone(), tenue),
+        let filas: Vec<FilaV> = (o.scroll..o.shown.len())
+            .take(g.vis)
+            .map(|pos| {
+                let it = &o.items[o.shown[pos]];
+                FilaV { tag: "", label: &it.label, hint: &it.hint, marcas: &[], sel: pos == o.selected }
+            })
+            .collect();
+        let cab = match (o.filtro, o.query.is_empty()) {
+            (true, false) => (o.query.clone(), false, true),
+            (true, true) => (format!("{}…", o.title), true, true),
+            _ => (o.title.clone(), true, false),
         };
-        let cab: Vec<char> = cabecera.chars().collect();
-        let cab = &cab[cab.len().saturating_sub(cols.saturating_sub(1))..];
-        for (k, &c) in cab.iter().enumerate() {
-            self.draw_glyph(buf, width, c, (tx + k * self.cw, ty, 1), (color, caja));
-        }
-        if o.filtro && !o.query.is_empty() {
-            rect(buf, width, (tx + cab.len() * self.cw, ty, 2, self.ch), txt); // cursor
-        }
-        rect(buf, width, (g.x + 1, g.items_y - 3, g.w - 2, 1), borde);
-        if o.shown.is_empty() {
-            for (k, c) in "No matches".chars().enumerate() {
-                self.draw_glyph(buf, width, c, (tx + k * self.cw, g.items_y + 3, 1), (tenue, caja));
-            }
-        }
-        for (fila, pos) in (o.scroll..o.shown.len()).take(g.vis).enumerate() {
-            let y = g.items_y + fila * g.rh;
-            let bg = if pos == o.selected { mezcla(caja, acento, 22) } else { caja };
-            if pos == o.selected {
-                rect(buf, width, (g.x + 1, y, g.w - 2, g.rh), bg);
-                rect(buf, width, (g.x + 1, y, 2, g.rh), acento);
-            }
-            let it = &o.items[o.shown[pos]];
-            let hint: Vec<char> = it.hint.chars().collect();
-            let max = (g.w.saturating_sub(24) / self.cw).saturating_sub(hint.len() + 1);
-            for (k, c) in it.label.chars().take(max).enumerate() {
-                self.draw_glyph(buf, width, c, (tx + k * self.cw, y + 3, 1), (txt, bg));
-            }
-            let hx = g.x + g.w - 12 - hint.len() * self.cw;
-            for (k, &c) in hint.iter().enumerate() {
-                self.draw_glyph(buf, width, c, (hx + k * self.cw, y + 3, 1), (tenue, bg));
-            }
-        }
+        let pie = if o.id == "proyectos" { "enter open in new tab   ⌘enter open in split   esc close" } else { "↑↓ move   enter select   esc close" };
+        self.dibujar_lista(buf, width, &g, (&cab.0, cab.1, cab.2), (pie, ""), &filas);
     }
 }
 
@@ -228,7 +178,13 @@ impl App {
     }
 
     // Aquí cae la elección de cualquier overlay: cada paquete añade su brazo por `id`.
-    fn overlay_elegido(&mut self, _id: &str, _i: usize, _alt: bool) {}
+    fn overlay_elegido(&mut self, id: &str, i: usize, alt: bool) {
+        match id {
+            "proyectos" => self.proyecto_elegido(i, alt),
+            "claude" => self.claude_elegido(i, alt),
+            _ => {}
+        }
+    }
 
     // Marcador de las funciones que aún no existen: abre un overlay de un renglón.
     pub fn pronto(&mut self, nombre: &str) {
@@ -239,7 +195,11 @@ impl App {
 
     // Punto único donde las acciones nuevas (atajo o paleta) se conectan a su función; cada paquete cambia su brazo.
     pub fn lanzar(&mut self, a: Act) {
-        self.pronto(crate::palette::etiqueta(a));
+        match a {
+            Act::Projects | Act::SaveLayout => self.proyectos(a), // projects.rs
+            Act::ClaudePane | Act::SendToClaude => self.claude(a), // claude.rs
+            _ => self.pronto(crate::palette::etiqueta(a)),
+        }
     }
 }
 

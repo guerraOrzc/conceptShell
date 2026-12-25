@@ -5,20 +5,20 @@
 
 # ── Font ───────────────────────────────────────────────
 # points (Cmd +/- changes it live)
-font_size = 16
-font_path = /System/Library/Fonts/Menlo.ttc
+font_size = 12.5
+font_path = /System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SF-Mono-Regular.otf
 # which face inside a .ttc font file (0 = the first)
 font_index = 0
 # 1.0 (tight) … 2.0 (loose)
-line_height = 1.2
+line_height = 1.25
 # margin around the text, logical px
-padding = 12
+padding = 14
 
 # ── Look ───────────────────────────────────────────────
 # active tab underline, palette selection, git branch
-accent = #7c7cf0
-background = #0b2a4a
-foreground = #dddddd
+accent = #8aa4ff
+background = #16171a
+foreground = #d7dae0
 cursor_blink = true
 # bottom line: git, folder, exit code, time
 status_line = true
@@ -27,21 +27,21 @@ dim_inactive = 0.4
 
 # ── 16 ANSI colors (new output only) ───────────────────
 # 0-7 normal, 8-15 bright: black red green yellow blue magenta cyan white
-color0 = #000000
-color1 = #cd3131
-color2 = #0dbc79
-color3 = #e5e510
-color4 = #2472c8
-color5 = #bc3fbc
-color6 = #11a8cd
-color7 = #e5e5e5
-color8 = #666666
-color9 = #f14c4c
-color10 = #23d18b
-color11 = #f5f543
-color12 = #3b8eea
-color13 = #d670d6
-color14 = #29b8db
+color0 = #1c1d21
+color1 = #f26d78
+color2 = #6fcf97
+color3 = #e5c07b
+color4 = #8aa4ff
+color5 = #c678dd
+color6 = #56b6c2
+color7 = #d7dae0
+color8 = #4a4f58
+color9 = #ff8a94
+color10 = #8be0ad
+color11 = #f0d08f
+color12 = #a9bcff
+color13 = #d78ef0
+color14 = #7cd0db
 color15 = #ffffff
 
 # ── Shell and projects ─────────────────────────────────
@@ -51,6 +51,7 @@ color15 = #ffffff
 # projects_dir = ~/Desktop/dev
 # opens file:line links (default: $EDITOR)
 # editor = code
+# claude_command = claude   # lo que ⌘⇧L escribe en el panel de Claude
 
 # ── AI (Cmd+I, Cmd+Shift+E) ────────────────────────────
 ai_enabled = true
@@ -58,11 +59,19 @@ ai_model = claude-opus-5-6
 # low | medium | high | xhigh | max
 ai_effort = low
 
-# ── Keyword highlighting (rules are read, coloring comes in the next sprint) ──
+# ── Keyword highlighting (only text in the default foreground color; skipped in vim/less/htop) ──
+# Built-in rules (ERROR/WARN/TODO/PASS words) apply when there are no `highlight` lines; any line below replaces them.
+# highlight_defaults = false   # turn the built-ins off without adding rules
 # highlight = \b(ERROR|error|FAILED|panicked)\b => #e06c75
 # highlight = \b(WARN|warning)\b => #e5c07b
 # highlight = \b(TODO|FIXME)\b => #c678dd
 # highlight = \b(ok|PASS|passed)\b => #98c379
+
+# ── Command-line highlighting (what you type at the prompt; zsh only) ──
+# known command (PATH, builtin, alias, function) vs. typo (red + underline); only default-color text
+# command_highlight = true
+# command_ok = #98c379
+# command_typo = #e06c75
 
 # ── Example theme to try: uncomment the block (and comment the one above) ──
 # background = #1e1e2e

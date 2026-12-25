@@ -8,12 +8,12 @@ const HIST_MAX: usize = 10_000;
 // Posición absoluta: (línea, columna). La línea 0 es la más vieja del historial.
 pub type Pos = (usize, usize);
 
-pub const FG: u32 = 0xdddddd;
-pub const BG: u32 = 0x0b2a4a;
+pub const FG: u32 = 0xd7dae0;
+pub const BG: u32 = 0x16171a;
 // 8 colores normales + 8 brillantes
 pub const COLORS: [u32; 16] = [
-    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
-    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+    0x1c1d21, 0xf26d78, 0x6fcf97, 0xe5c07b, 0x8aa4ff, 0xc678dd, 0x56b6c2, 0xd7dae0,
+    0x4a4f58, 0xff8a94, 0x8be0ad, 0xf0d08f, 0xa9bcff, 0xd78ef0, 0x7cd0db, 0xffffff,
 ];
 
 // atributos de texto: un bit cada uno
@@ -69,6 +69,7 @@ const M_D0: u16 = 16; // la D llegó con el cursor en la columna 0 (la fila mism
 const LINKS_MAX: usize = 4096; // URIs OSC 8 distintas que recordamos (lleno: los enlaces nuevos se ignoran)
 const URI_MAX: usize = 2048;
 const EVENTS_MAX: usize = 256; // eventos sin drenar (un `yes $'\a'` no crece sin fin)
+const CMDS_MAX: usize = 40_000; // nombres de comandos que aceptamos del shell (PATH + alias + funciones suelen ser ~3000)
 const OSC_MAX: usize = 1024; // título/cwd más largos que esto se ignoran
 
 // Eventos que la app debe atender (Session::pump los drena): campana, notificación OSC 9/777, comando terminado.
@@ -185,6 +186,7 @@ pub struct Grid {
     pub events: Vec<GridEvent>, // campana / notificaciones / comando terminado; Session::pump los saca
     cmd_start: Option<Pos>,   // dónde empezó lo escrito (marca B), hasta que llega la C
     cmd_text: Option<String>, // el comando capturado en la C, hasta que llega la D
+    cmds: std::collections::HashSet<String>, // nombres de comandos que manda el shell (OSC 6973;cmds): para colorear lo que escribes
     cur_link: u16,            // enlace OSC 8 activo (0 = ninguno)
     pub link_uris: Vec<String>, // tabla de URIs; el id de `Span` es índice + 1
     links: Vec<Span>,         // enlace por fila (física, rota con `origin`, como `marks`)
@@ -219,7 +221,7 @@ impl Grid {
             saved: (0, 0, FG, BG, 0), saved_alt: (0, 0, FG, BG, 0),
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
             app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(), events: Vec::new(),
-            cmd_start: None, cmd_text: None, cur_link: 0, link_uris: Vec::new(), links: vec![Span::default(); rows], alt_links: vec![Span::default(); rows], hlinks: VecDeque::new(),
+            cmd_start: None, cmd_text: None, cmds: Default::default(), cur_link: 0, link_uris: Vec::new(), links: vec![Span::default(); rows], alt_links: vec![Span::default(); rows], hlinks: VecDeque::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG, pal: COLORS, dim: 0,
             marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
@@ -315,8 +317,40 @@ impl Grid {
         }
     }
 
+    pub fn default_fg(&self) -> u32 {
+        self.dfg
+    }
+
     pub fn is_alt(&self) -> bool {
         self.in_alt
+    }
+
+    // ¿El shell nos dijo qué comandos existen?
+    pub fn cmds_conocidos(&self) -> bool {
+        !self.cmds.is_empty()
+    }
+    pub fn es_comando(&self, n: &str) -> bool {
+        self.cmds.contains(n)
+    }
+
+    // Celdas de lo que se está escribiendo en el prompt vivo: (línea absoluta, columna, celda), desde la marca B
+    // y siguiendo las filas con wrap suave. Vacío en pantalla alterna o si el comando ya se ejecutó (llegó la C).
+    // shortcut: una línea con salto real (`\` + Enter) no se sigue; subir si molesta.
+    pub fn input_cells(&self) -> Vec<(usize, usize, Cell)> {
+        let (Some((l0, c0)), false) = (self.cmd_start, self.in_alt) else { return Vec::new() };
+        let mut out = Vec::new();
+        for l in l0..l0 + 16 {
+            let Some(row) = self.line(l) else { break };
+            out.extend(row.iter().enumerate().skip(if l == l0 { c0 } else { 0 }).map(|(x, c)| (l, x, *c)));
+            if !self.line_wrap(l) {
+                break;
+            }
+        }
+        out
+    }
+    // Línea absoluta y columna del cursor.
+    pub fn cursor_abs(&self) -> (usize, usize) {
+        (self.history.len() + self.cy, self.cx)
     }
 
     // Línea absoluta (historial primero, luego la pantalla).
@@ -937,6 +971,11 @@ impl Perform for Grid {
                 let t = |i: usize| p.get(i).and_then(|s| limpiar(s)).unwrap_or_default();
                 let body = p.get(3..).map(|b| limpiar(&b.join(&b';')).unwrap_or_default()).unwrap_or_default();
                 self.evento(GridEvent::Notify { title: t(2), body });
+            }
+            Some(b"6973") if p.get(1) == Some(&&b"cmds"[..]) => {
+                // nombres separados por espacio (zsh no deja espacios en un nombre de comando útil); reemplaza el conjunto anterior
+                let r = p.get(2..).map(|u| u.join(&b';')).unwrap_or_default();
+                self.cmds = String::from_utf8_lossy(&r).split(' ').filter(|n| !n.is_empty() && n.len() <= 128).take(CMDS_MAX).map(String::from).collect();
             }
             Some(b"133") if !self.in_alt => {
                 let f = match p.get(1).and_then(|s| s.first()) {
