@@ -19,6 +19,7 @@ mod overlay;
 mod palette;
 mod pty;
 mod render;
+mod search;
 mod session;
 mod tabbar;
 
@@ -89,6 +90,7 @@ struct App {
     size: f32,  // tamaño de fuente actual en pt lógicos (Cmd +/-/0 lo cambian)
     scale: f64, // factor de escala de la pantalla actual
     palette: palette::Palette,
+    busq: search::Estado, // ⌘F: búsqueda abierta y última consulta
     ai: ai::Ai,
     ai_panel: aipanel::Panel,
     ai_tick: Instant, // próximo redibujo para animar "Thinking…"
@@ -609,6 +611,9 @@ impl ApplicationHandler<()> for App {
         if self.ia_evento(&event) {
             return; // Cmd+I / Cmd+Shift+E, o el panel de IA abierto se queda con teclas y mouse
         }
+        if self.busq_evento(&event) {
+            return; // barra de búsqueda abierta: se queda con el teclado (cerrada no toca nada)
+        }
         if let WindowEvent::KeyboardInput { event: k, .. } = &event
             && k.state.is_pressed()
         {
@@ -679,6 +684,7 @@ impl ApplicationHandler<()> for App {
             WindowEvent::MouseInput { state, button: MouseButton::Middle, .. } if state.is_pressed() => self.clic_barra(true),
             WindowEvent::RedrawRequested => {
                 self.pump();
+                self.busq_refrescar();
                 let paneles = self.paneles();
                 let divs = self.divisores();
                 let Some(r) = &mut self.ready else { return };
@@ -697,6 +703,7 @@ impl ApplicationHandler<()> for App {
                     // varios paneles y ventana activa: el texto de los que no tienen foco se apaga (se redibuja todo cada frame, no hay filas sucias que marcar)
                     s.grid.dim = if paneles.len() > 1 && win_focus && id != foco { (dim * 100.0).round() as u32 } else { 0 };
                     r.font.hover = self.links.hover.as_ref().filter(|h| h.0 == id).map_or_else(Vec::new, |h| h.1.clone());
+                    r.font.busq = self.busq.tramos(id, &s.grid);
                     r.font.cwd = s.cwd();
                     r.font.draw(&mut r.gpu.buf, size.width as usize, rect, &s.grid);
                 }
@@ -732,6 +739,10 @@ impl ApplicationHandler<()> for App {
                 }
                 if !divs.is_empty() {
                     r.font.draw_dividers(&mut r.gpu.buf, size.width as usize, &divs, self.hot_div.as_deref());
+                }
+                if let Some((id, v)) = self.busq.vista() && let Some(&(_, rect)) = paneles.iter().find(|p| p.0 == id) {
+                    r.font.draw_busqueda(&mut r.gpu.buf, size.width as usize, rect, &v);
+                    r.gpu.invalidar(); // el recuadro tapa filas que la grilla considera limpias
                 }
                 if self.palette.open {
                     r.font.draw_palette(&mut r.gpu.buf, size.width as usize, size.height as usize, &self.palette);
@@ -818,6 +829,7 @@ fn main() {
         tecla:None,
         mouse_pos: (0.0, 0.0),
         palette: Default::default(),
+        busq: Default::default(),
     };
     event_loop.run_app(&mut app).unwrap();
 }

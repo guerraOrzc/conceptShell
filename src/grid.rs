@@ -354,7 +354,7 @@ impl Grid {
     }
 
     // Línea absoluta (historial primero, luego la pantalla).
-    fn line(&self, abs: usize) -> Option<&[Cell]> {
+    pub fn line(&self, abs: usize) -> Option<&[Cell]> {
         let h = self.history.len();
         if abs < h {
             Some(&self.history[abs])
@@ -363,6 +363,14 @@ impl Grid {
         } else {
             None
         }
+    }
+
+    // Filas en el historial y filas absolutas en total (historial + pantalla).
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+    pub fn total_lines(&self) -> usize {
+        self.history.len() + self.rows
     }
 
     // Línea absoluta de la fila `y` de la pantalla tal como se ve ahora (con el scroll).

@@ -233,6 +233,7 @@ impl App {
             Act::ClaudePane | Act::SendToClaude => self.claude(a), // claude.rs
             Act::PrView => self.pr_view(), // pr.rs
             Act::History => self.historial_proyecto(), // history.rs
+            Act::Search | Act::NextMatch | Act::PrevMatch => self.buscar(a), // search.rs
             _ => self.pronto(crate::palette::etiqueta(a)),
         }
     }

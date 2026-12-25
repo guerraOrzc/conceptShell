@@ -66,6 +66,7 @@ pub struct Font {
     pub radio: usize, // radio de las esquinas de paleta / paneles flotantes, en píxeles físicos
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
     pub accent: u32, // color de acento (pestaña activa, selección de paleta, divisor resaltado)
+    pub busq: Vec<(usize, usize, usize, bool)>, // coincidencias de ⌘F visibles en el panel que se dibuja: (línea absoluta, c0, c1, ¿la actual?), por línea
     pub hover: Vec<(usize, usize, usize)>, // enlace bajo el puntero con Cmd en el panel que se dibuja: un tramo (línea absoluta, columnas [c0, c1)) por fila que ocupa
     clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
     emojis: HashMap<(char, usize), Option<Vec<u8>>>, // RGBA por (emoji, celdas de ancho); None = CoreText no lo tiene
@@ -87,7 +88,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, escala: 1.0, radio: 0, bg: crate::grid::BG, accent: 0x8aa4ff, hover: Vec::new(), clip: None, emojis: HashMap::new(), hl: crate::highlight::Highlighter::new(), subrayador: Default::default(), link_underline: true, cwd: None, cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, escala: 1.0, radio: 0, bg: crate::grid::BG, accent: 0x8aa4ff, busq: Vec::new(), hover: Vec::new(), clip: None, emojis: HashMap::new(), hl: crate::highlight::Highlighter::new(), subrayador: Default::default(), link_underline: true, cwd: None, cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -140,9 +141,14 @@ impl Font {
         self.clip = Some(rect);
         let dfg = grid.default_fg();
         let cmdline = if grid.view == 0 { self.hl.cmdline(grid) } else { Vec::new() }; // lo que escribes en el prompt vivo: comando conocido / typo
+        let busq = std::mem::take(&mut self.busq); // ordenado por línea: por fila se parte con búsqueda binaria
         let enlaces = if self.link_underline { self.subrayador.tramos(grid, self.cwd.as_deref()) } else { Vec::new() };
         for y in 0..grid.rows {
             let spans = if self.hl.activo(grid) { self.hl.fila(grid, y) } else { Vec::new() };
+            let abs = grid.abs_line(y);
+            let i0 = busq.partition_point(|t| t.0 < abs);
+            let coin_fila = busq[i0..].iter().take_while(|t| t.0 == abs);
+            let coin_fila: Vec<_> = coin_fila.collect();
             for x in 0..grid.cols {
                 let cell = grid.cell_at(x, y);
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
@@ -169,6 +175,11 @@ impl Font {
                 let es_cursor = grid.view == 0 && grid.cursor_visible && (x, y) == (grid.cx, grid.cy);
                 if grid.is_selected(grid.abs_line(y), x) {
                     (fg, bg) = (bg, fg); // selección: colores invertidos
+                }
+                if let Some(&&(.., actual)) = coin_fila.iter().find(|t| (t.1..t.2).contains(&x)) {
+                    // coincidencia de búsqueda: amarillo suave; la actual, fuerte y con texto oscuro
+                    bg = if actual { crate::overlay::AMARILLO } else { mezcla(bg, crate::overlay::AMARILLO, 40) };
+                    if actual { fg = 0x16171a }
                 }
                 if es_cursor && grid.focused && grid.blink_on {
                     (fg, bg) = (bg, self.accent); // el cursor es un bloque de acento con el texto en el color del fondo
@@ -220,6 +231,7 @@ impl Font {
         }
         self.draw_blocks(buf, width, rect, grid);
         self.clip = None;
+        self.busq = busq;
     }
 
     // Bloques de comandos: línea de 1px sobre el prompt y barra de 3px en el margen izquierdo (verde = 0, rojo = error, gris = corriendo).
@@ -416,6 +428,35 @@ impl Font {
         let (r, g, b) = (k(16), k(8), k(0));
         for p in buf.iter_mut() {
             *p = ((((*p >> 16) & 255) * (100 - t) + r) / 100) << 16 | ((((*p >> 8) & 255) * (100 - t) + g) / 100) << 8 | (((*p & 255) * (100 - t) + b) / 100);
+        }
+    }
+
+    // Caja de la barra de búsqueda (⌘F): arriba a la derecha del panel. 35 celdas: ⌕ consulta(18) cuenta(9) ↑↓ ×.
+    pub fn busq_caja(&self, r: &Rect) -> (usize, usize, usize, usize) {
+        let w = 35 * self.cw + self.ch;
+        let m = (8.0 * self.escala).round() as usize;
+        ((r.x + r.w).saturating_sub(w + m).max(r.x), r.y + m, w, self.ch * 7 / 4)
+    }
+
+    pub fn draw_busqueda(&mut self, buf: &mut [u32], width: usize, r: Rect, v: &crate::search::Vista) {
+        let t = self.tonos();
+        let (x, y, w, h) = self.busq_caja(&r);
+        caja_redonda(buf, width, (x, y, w, h), self.radio, t.anillo, t.caja);
+        let (cw, ch) = (self.cw, self.ch);
+        let (tx, ty) = (x + ch / 2, y + (h - ch) / 2);
+        let mut cel = vec![('⌕', 0, self.accent), ('↑', 31, t.tenue), ('↓', 32, t.tenue), ('×', 34, t.tenue)];
+        let q: Vec<char> = v.consulta.chars().collect();
+        let q = &q[q.len().saturating_sub(17)..];
+        for (k, &c) in q.iter().enumerate() {
+            cel.push((c, 2 + k, t.txt));
+        }
+        rect(buf, width, (tx + (2 + q.len()) * cw, ty, ((1.5 * self.escala).round() as usize).max(1), ch), self.accent);
+        let cuenta: Vec<char> = v.cuenta.chars().collect();
+        for (k, &c) in cuenta.iter().take(9).enumerate() {
+            cel.push((c, 30 - cuenta.len().min(9) + k, if v.sin { crate::overlay::ROJO } else { t.tenue }));
+        }
+        for (c, col, fg) in cel {
+            self.draw_glyph(buf, width, c, (tx + col * cw, ty, 1), (fg, t.caja));
         }
     }
 
@@ -841,6 +882,32 @@ mod tests {
         let der = f.pad + f.cw + f.cw / 2; // columna dentro de la celda SPACER
         let hay = buf.chunks(w).any(|r| r[der..f.pad + 2 * f.cw].iter().any(|&px| px != f.bg));
         assert!(hay, "la mitad derecha del carácter ancho quedó tapada");
+    }
+
+    // Resaltado de búsqueda y barra: hay amarillo (coincidencias) y la barra dibuja su caja. DUMP_PPM=ruta vuelca el buffer para verlo.
+    #[test]
+    fn busqueda_resalta_y_dibuja_barra() {
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        f.pad = 6;
+        let r = Rect { x: 0, y: 0, w: f.cw * 60, h: f.ch * 8 };
+        let mut buf = vec![0u32; r.w * r.h];
+        let mut g = Grid::new(60, 8);
+        let mut p = vte::Parser::new();
+        p.advance(&mut g, "uno dos tres\r\nfoo bar foo\r\n世界 foo\r\n".as_bytes());
+        g.norm();
+        f.busq = vec![(0, 4, 7, false), (1, 0, 3, true)];
+        f.draw(&mut buf, r.w, r, &g);
+        assert!(buf.contains(&crate::overlay::AMARILLO), "falta la coincidencia actual");
+        assert!(f.busq.len() == 2, "draw devuelve las coincidencias");
+        f.draw_busqueda(&mut buf, r.w, r, &crate::search::Vista { consulta: "foo", cuenta: "2/3".into(), sin: false });
+        let (x, y, w, h) = f.busq_caja(&r);
+        assert!(x + w <= r.w && y + h <= r.h);
+        assert!(buf.contains(&f.tonos().caja));
+        if let Ok(ruta) = std::env::var("DUMP_PPM") {
+            let mut o = format!("P6\n{} {}\n255\n", r.w, r.h).into_bytes();
+            o.extend(buf.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]));
+            std::fs::write(ruta, o).unwrap();
+        }
     }
 
     // Dos grillas en dos rects de un mismo buffer: nada se pinta fuera de su rect (aunque la grilla sea más grande que el rect).

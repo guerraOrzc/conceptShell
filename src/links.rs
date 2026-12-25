@@ -32,7 +32,12 @@ pub struct Link {
 }
 
 // Marcador de la celda SPACER (mitad de un carácter ancho): no es espacio, así no parte la palabra.
-const RELLENO: char = '\u{200b}';
+pub(crate) const RELLENO: char = '\u{200b}';
+
+// Una `char` por celda (RELLENO en la mitad derecha de un ancho; de un cluster, su primer carácter).
+pub(crate) fn chars_de(f: &[crate::grid::Cell]) -> Vec<char> {
+    f.iter().map(|c| if c.attrs & SPACER != 0 { RELLENO } else if c.attrs & CLUSTER != 0 { crate::grid::cluster_text(c.ch).chars().next().unwrap_or(' ') } else { c.ch }).collect()
+}
 
 // Una `char` por columna de la fila en pantalla `y` (así el índice es la columna).
 fn fila_chars(g: &crate::grid::Grid, y: usize) -> Vec<char> {
