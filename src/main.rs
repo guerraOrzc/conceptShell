@@ -1,6 +1,8 @@
 mod ai;
 mod claude;
 mod highlight;
+mod history;
+mod pr;
 mod projects;
 mod aipanel;
 mod bg;

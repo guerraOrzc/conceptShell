@@ -182,6 +182,8 @@ impl App {
         match id {
             "proyectos" => self.proyecto_elegido(i, alt),
             "claude" => self.claude_elegido(i, alt),
+            "pr" => self.pr_elegido(i, alt),
+            "historial" => self.historial_elegido(i, alt),
             _ => {}
         }
     }
@@ -198,6 +200,8 @@ impl App {
         match a {
             Act::Projects | Act::SaveLayout => self.proyectos(a), // projects.rs
             Act::ClaudePane | Act::SendToClaude => self.claude(a), // claude.rs
+            Act::PrView => self.pr_view(), // pr.rs
+            Act::History => self.historial_proyecto(), // history.rs
             _ => self.pronto(crate::palette::etiqueta(a)),
         }
     }
