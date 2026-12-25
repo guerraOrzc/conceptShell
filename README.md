@@ -23,18 +23,25 @@ Abre una ventana con zsh (`$SHELL`). Funcionan `ls`, `echo`, colores básicos, B
 
 ## Configuración
 
-Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios; claves desconocidas se ignoran):
+Ejemplo completo con todos los valores por defecto: `config.example` (cópialo a `~/.config/terminal/config`).
+
+Archivo opcional `~/.config/terminal/config` (`clave = valor`, `#` comentarios):
 
     # font_size = 16
     # font_path = /System/Library/Fonts/Menlo.ttc
     # font_index = 0          # para archivos .ttc
     # shell = /bin/zsh        # por defecto $SHELL
     # cursor_blink = true
-    # padding = 8             # margen en px lógicos alrededor de la grilla
+    # padding = 12            # margen en px lógicos alrededor de la grilla
+    # line_height = 1.2       # interlineado: multiplicador del alto de línea (1.0–2.0)
     # background = #1e1e1e    # tema: fondo
     # foreground = #d4d4d4    # tema: texto
     # dim_inactive = 0.4      # 0–1: apaga el texto de los paneles sin foco (0 = desactivado)
+    # accent = #7c7cf0        # color de acento (pestaña activa, fila elegida en la paleta)
+    # status_line = true      # línea de estado abajo: git, carpeta, código de salida y hora
     # color0 = #000000        # … color15: paleta ANSI (0–7 normales, 8–15 brillantes)
+
+**Los cambios se aplican sin reiniciar:** al volver el foco a la ventana, si el archivo cambió, se vuelve a leer (edítalo en otro programa y regresa); también con Cmd+P → "Reload config". Se re-aplica fuente, interlineado, margen, colores, acento, línea de estado, parpadeo y `ai_*`; `shell` solo afecta a los paneles nuevos y la paleta ANSI al texto nuevo. El tamaño de fuente que dejaste con Cmd +/- se conserva, salvo que cambies `font_size` en el archivo. **Los errores se ven en la app:** una clave desconocida (un typo), un valor inválido o uno recortado (p. ej. `line_height 10 → 2.0 (max)`) salen en rojo en la línea de estado unos segundos (en un popup si `status_line = false`) y también por stderr.
 
 Con varios paneles visibles, el texto de los que no tienen foco se mezcla `dim_inactive` hacia su fondo (con un solo panel, o con la ventana sin foco, no cambia nada). Los `color0`…`color15` cambian los 16 colores ANSI; los valores inválidos se ignoran. Solo afectan al texto nuevo (y a procesos nuevos); lo ya dibujado conserva su color. Ejemplo de tema:
 

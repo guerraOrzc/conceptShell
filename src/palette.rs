@@ -6,7 +6,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, Ask, Explain, SplitRight, SplitDown, FocusNext, Zoom, ClosePane, Quit, NewTab, CloseTab, NextTab, PrevTab }
+pub enum Act { Copy, Paste, Clear, FontUp, FontDown, FontReset, PrevPrompt, NextPrompt, CopyLast, Blink, Config, ReloadConfig, Ask, Explain, SplitRight, SplitDown, FocusNext, Zoom, ClosePane, Quit, NewTab, CloseTab, NextTab, PrevTab, Projects, Search, NextMatch, PrevMatch, PrView, ClaudePane, SendToClaude, History, GitDiff, SaveLayout }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind { Action(Act), Cmd }
@@ -30,6 +30,7 @@ const ACCIONES: &[(&str, &str, Act)] = &[
     ("Copy last output", "⌘⇧C", Act::CopyLast),
     ("Toggle cursor blink", "", Act::Blink),
     ("Open config file", "", Act::Config),
+    ("Reload config", "", Act::ReloadConfig),
     ("Ask AI…", "⌘I", Act::Ask),
     ("Explain last command", "⌘⇧E", Act::Explain),
     ("Split right", "⌘D", Act::SplitRight),
@@ -42,7 +43,37 @@ const ACCIONES: &[(&str, &str, Act)] = &[
     ("Next tab", "⌃⇥", Act::NextTab),
     ("Previous tab", "⌃⇧⇥", Act::PrevTab),
     ("Quit", "⌘Q", Act::Quit),
+    ("Open project…", "⌘O", Act::Projects),
+    ("Search in output", "⌘F", Act::Search),
+    ("Next match", "⌘G", Act::NextMatch),
+    ("Previous match", "⌘⇧G", Act::PrevMatch),
+    ("Pull request / CI", "⌘⇧P", Act::PrView),
+    ("Open Claude pane", "⌘⇧L", Act::ClaudePane),
+    ("Send selection to Claude", "⌘⇧K", Act::SendToClaude),
+    ("Project history", "⌘⇧H", Act::History),
+    ("Git diff", "", Act::GitDiff),
+    ("Save project layout", "", Act::SaveLayout),
 ];
+
+// Nombre de una acción (el de la paleta).
+pub fn etiqueta(a: Act) -> &'static str {
+    ACCIONES.iter().find(|x| x.2 == a).map_or("", |x| x.0)
+}
+
+// Atajos Cmd+tecla de los paquetes nuevos (la tecla en minúscula, con o sin Shift).
+pub fn atajo_nuevo(tecla: &str, shift: bool) -> Option<Act> {
+    Some(match (tecla, shift) {
+        ("o", false) => Act::Projects,
+        ("f", false) => Act::Search,
+        ("g", false) => Act::NextMatch,
+        ("g", true) => Act::PrevMatch,
+        ("p", true) => Act::PrView,
+        ("l", true) => Act::ClaudePane,
+        ("k", true) => Act::SendToClaude,
+        ("h", true) => Act::History,
+        _ => return None,
+    })
+}
 
 pub const MAX_VIS: usize = 12;
 
@@ -219,7 +250,7 @@ impl App {
     pub fn paleta_evento(&mut self, el: &ActiveEventLoop, ev: &WindowEvent) -> bool {
         match ev {
             WindowEvent::KeyboardInput { event: k, .. } if !self.palette.open => {
-                let abre = k.state.is_pressed() && self.mods.super_key() && matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("p"));
+                let abre = k.state.is_pressed() && self.mods.super_key() && !self.mods.shift_key() && matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("p"));
                 if abre && !self.sess().exited {
                     let mut rec = comandos_sesion(self.grid());
                     rec.extend(leer_historial());
@@ -308,6 +339,7 @@ impl App {
                 self.redraw();
             }
             Act::Config => abrir_config(),
+            Act::ReloadConfig => self.recargar_config(true),
             Act::Ask => self.abrir_ia(crate::ai::AiKind::Command),
             Act::Explain => self.abrir_ia(crate::ai::AiKind::Explain),
             Act::SplitRight => self.split_focused(crate::layout::Dir::Horizontal),
@@ -325,6 +357,7 @@ impl App {
             Act::NextTab => self.tab_rel(1),
             Act::PrevTab => self.tab_rel(-1),
             Act::Quit => el.exit(),
+            Act::Projects | Act::Search | Act::NextMatch | Act::PrevMatch | Act::PrView | Act::ClaudePane | Act::SendToClaude | Act::History | Act::GitDiff | Act::SaveLayout => self.lanzar(a),
         }
     }
 }

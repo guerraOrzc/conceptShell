@@ -1,5 +1,5 @@
 // Una sesión = todo lo de UN terminal: grilla, parser, pty y su estado (selección, rueda, si el shell terminó).
-use crate::grid::Grid;
+use crate::grid::{Grid, GridEvent};
 use crate::{input, pty};
 use std::path::PathBuf;
 use winit::event_loop::EventLoopProxy;
@@ -7,12 +7,28 @@ use winit::event_loop::EventLoopProxy;
 // Bytes que sacamos del buffer por vuelta dentro de `pump`.
 const CHUNK: usize = 16 * 1024;
 
+// Estado git de la carpeta del panel. Lo rellena un hilo de fondo (paso 0 / P1); la línea de estado solo lo lee.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct GitInfo {
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged: u32,
+    pub dirty: u32,
+    pub untracked: u32,
+    pub added: u32,   // líneas añadidas en el árbol de trabajo respecto a HEAD (índice + sin añadir)
+    pub removed: u32, // líneas quitadas
+}
+
 pub struct Session {
     pub grid: Grid,
     parser: vte::Parser,
     pty: pty::Pty,
     pub exited: bool,      // el shell terminó: la próxima tecla cierra el panel
     pub mouse: input::Mouse, // selección / arrastre / rueda de ESTE terminal
+    pub git: Option<GitInfo>, // None = no es repo o aún no se sabe
+    pub events: Vec<GridEvent>, // eventos del grid ya sacados; App::pump los atiende y los vacía
+    pub git_cwd: Option<String>, // carpeta (OSC 7) para la que se pidió el último git
 }
 
 impl Session {
@@ -21,7 +37,7 @@ impl Session {
         let mut grid = Grid::new(cols, rows);
         grid.set_default_colors(colors.0, colors.1);
         let pty = pty::Pty::spawn(cols as u16, rows as u16, shell, cwd, proxy);
-        Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default() }
+        Session { grid, parser: vte::Parser::new(), pty, exited: false, mouse: Default::default(), git: None, events: Vec::new(), git_cwd: None }
     }
 
     // Saca y parsea UN trozo (hasta 16 KB) de la salida. Devuelve (bytes parseados, queda más por leer).
@@ -34,6 +50,7 @@ impl Session {
             self.pty.write(&self.grid.replies);
             self.grid.replies.clear();
         }
+        self.events.append(&mut self.grid.events);
         if exited && !self.exited {
             self.exited = true;
             self.pty.reap();

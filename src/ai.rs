@@ -109,6 +109,11 @@ impl Ai {
         }
     }
 
+    // Recarga de config: el modelo, el esfuerzo y el interruptor se leen en cada pedido.
+    pub fn configurar(&mut self, cfg: &Config) {
+        (self.model, self.effort, self.enabled) = (cfg.ai_model.clone(), cfg.ai_effort.clone(), cfg.ai_enabled);
+    }
+
     // Lanza el pedido en segundo plano; al llegar datos manda UN aviso al proxy (nunca en bucle).
     pub fn ask(&self, req: AiRequest) {
         self.cancel();

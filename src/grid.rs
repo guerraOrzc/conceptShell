@@ -66,7 +66,27 @@ const M_B: u16 = 2; // fin del prompt (empieza lo que escribes)
 const M_C: u16 = 4; // empieza la salida del comando
 const M_D: u16 = 8; // terminó el comando
 const M_D0: u16 = 16; // la D llegó con el cursor en la columna 0 (la fila misma no es salida)
+const LINKS_MAX: usize = 4096; // URIs OSC 8 distintas que recordamos (lleno: los enlaces nuevos se ignoran)
+const URI_MAX: usize = 2048;
+const EVENTS_MAX: usize = 256; // eventos sin drenar (un `yes $'\a'` no crece sin fin)
 const OSC_MAX: usize = 1024; // título/cwd más largos que esto se ignoran
+
+// Eventos que la app debe atender (Session::pump los drena): campana, notificación OSC 9/777, comando terminado.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridEvent {
+    Bell,
+    Notify { title: String, body: String },
+    CommandDone { cmd: String, exit: Option<i32> },
+}
+
+// Enlace OSC 8 de una fila: id en `link_uris` (1-based, 0 = ninguno) y columnas [c0, c1).
+// shortcut: un solo enlace por fila (el primero); varios enlaces en la misma línea (`ls --hyperlink`) solo dejan el primero. Mejor: Vec de spans por fila.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Span {
+    id: u16,
+    c0: u16,
+    c1: u16,
+}
 
 // Un bloque = un comando: prompt, lo que se escribió, su salida. Líneas absolutas (las mismas de la selección).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +182,14 @@ pub struct Grid {
     pub blink_on: bool,       // fase del parpadeo del cursor (main.rs lo alterna)
     pub bracketed_paste: bool, // ?2004
     pub replies: Vec<u8>,     // respuestas para el shell (DA, DSR...)
+    pub events: Vec<GridEvent>, // campana / notificaciones / comando terminado; Session::pump los saca
+    cmd_start: Option<Pos>,   // dónde empezó lo escrito (marca B), hasta que llega la C
+    cmd_text: Option<String>, // el comando capturado en la C, hasta que llega la D
+    cur_link: u16,            // enlace OSC 8 activo (0 = ninguno)
+    pub link_uris: Vec<String>, // tabla de URIs; el id de `Span` es índice + 1
+    links: Vec<Span>,         // enlace por fila (física, rota con `origin`, como `marks`)
+    alt_links: Vec<Span>,
+    hlinks: VecDeque<Span>,   // lo mismo para cada fila del historial
     history: VecDeque<Vec<Cell>>, // filas que salieron por arriba (pantalla principal)
     pub view: usize,          // líneas que estamos scrolleadas hacia atrás (0 = en vivo)
     sel: Option<(Pos, Pos)>,  // selección, en coordenadas absolutas
@@ -190,7 +218,8 @@ impl Grid {
             cx: 0, cy: 0, fg: FG, bg: BG, attrs: 0, top: 0, bot: rows - 1,
             saved: (0, 0, FG, BG, 0), saved_alt: (0, 0, FG, BG, 0),
             prev: vec![BLANK; cols * rows], prev_cur: (0, 0, true),
-            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(),
+            app_cursor: false, autowrap: true, cursor_visible: true, focused: true, blink_on: true, bracketed_paste: false, replies: Vec::new(), events: Vec::new(),
+            cmd_start: None, cmd_text: None, cur_link: 0, link_uris: Vec::new(), links: vec![Span::default(); rows], alt_links: vec![Span::default(); rows], hlinks: VecDeque::new(),
             history: VecDeque::new(), view: 0, sel: None, force: false, origin: 0,
             wraps: vec![false; rows], alt_wraps: vec![false; rows], hwrap: VecDeque::new(), dfg: FG, dbg: BG, pal: COLORS, dim: 0,
             marks: vec![0; rows], alt_marks: vec![0; rows], hmarks: VecDeque::new(), input_col: 0, title: None, cwd: None, title_changed: false,
@@ -204,6 +233,7 @@ impl Grid {
             self.cells.rotate_left(self.origin * self.cols);
             self.wraps.rotate_left(self.origin);
             self.marks.rotate_left(self.origin);
+            self.links.rotate_left(self.origin);
             self.origin = 0;
         }
     }
@@ -338,6 +368,7 @@ impl Grid {
         self.history.clear();
         self.hwrap.clear();
         self.hmarks.clear();
+        self.hlinks.clear();
         self.view = 0;
         self.sel = None;
         self.force = true;
@@ -349,6 +380,7 @@ impl Grid {
         self.cells.fill(b);
         self.wraps.fill(false);
         self.marks.fill(0);
+        self.links.fill(Span::default());
         (self.cx, self.cy) = (0, 0);
         self.clear_history();
     }
@@ -364,8 +396,10 @@ impl Grid {
         self.history.push_back(v);
         self.hwrap.push_back(self.wraps[y]);
         self.hmarks.push_back(self.marks[y]);
+        self.hlinks.push_back(self.links[y]);
         if lleno {
             self.hwrap.pop_front();
+            self.hlinks.pop_front();
             self.hmarks.pop_front(); // los bloques que se caen del tope desaparecen solos
             // los índices absolutos se corren una línea
             if let Some((a, b)) = &mut self.sel {
@@ -433,6 +467,7 @@ impl Grid {
         self.cells[a * c..].fill(d);
         self.wraps[a..].fill(false);
         self.marks[a + 1..].fill(0);
+        self.links[a..].fill(Span::default());
         self.marks[a] &= M_A | M_B;
     }
 
@@ -450,6 +485,7 @@ impl Grid {
             self.alt = vec![d; cols * rows];
             self.alt_wraps = vec![false; rows];
             self.alt_marks = vec![0; rows];
+            self.alt_links = vec![Span::default(); rows];
         } else {
             let shift = (self.cy + 1).saturating_sub(rows);
             let d = self.dblank();
@@ -477,6 +513,9 @@ impl Grid {
             let cm = |w: &[u16]| (0..rows).map(|y| w.get(y + shift).copied().unwrap_or(0)).collect::<Vec<u16>>();
             self.marks = cm(&self.marks);
             self.alt_marks = cm(&self.alt_marks);
+            let cl = |w: &[Span]| (0..rows).map(|y| w.get(y + shift).copied().unwrap_or_default()).collect::<Vec<Span>>();
+            self.links = cl(&self.links);
+            self.alt_links = cl(&self.alt_links);
             self.cy -= shift;
         }
         self.view = self.view.min(self.history.len());
@@ -571,6 +610,9 @@ impl Grid {
         }
         (self.history, self.hwrap, self.cells, self.wraps) = (hist, hwrap, cells, wraps);
         (self.hmarks, self.marks) = (hmarks, marks);
+        // shortcut: el reflow descarta los enlaces OSC 8 (cambian las columnas); mejor: viajar con la línea lógica como las marcas
+        self.hlinks = VecDeque::from(vec![Span::default(); self.history.len()]);
+        self.links = vec![Span::default(); rows];
         (self.cols, self.rows) = (cols, rows);
         (self.cx, self.cy) = (cc, ci - shift);
     }
@@ -604,6 +646,7 @@ impl Grid {
             self.cells[o * c..(o + 1) * c].fill(b);
             self.wraps[o] = false;
             self.marks[o] = 0;
+            self.links[o] = Span::default();
             self.origin = (o + 1) % self.rows;
             return;
         }
@@ -618,6 +661,8 @@ impl Grid {
         self.wraps[bot + 1 - n..bot + 1].fill(false);
         self.marks.copy_within(top + n..bot + 1, top);
         self.marks[bot + 1 - n..bot + 1].fill(0);
+        self.links.copy_within(top + n..bot + 1, top);
+        self.links[bot + 1 - n..bot + 1].fill(Span::default());
         let b = self.blank();
         self.cells[(bot + 1 - n) * c..(bot + 1) * c].fill(b);
     }
@@ -631,6 +676,8 @@ impl Grid {
         self.wraps[top..top + n].fill(false);
         self.marks.copy_within(top..bot + 1 - n, top + n);
         self.marks[top..top + n].fill(0);
+        self.links.copy_within(top..bot + 1 - n, top + n);
+        self.links[top..top + n].fill(Span::default());
         let b = self.blank();
         self.cells[top * c..(top + n) * c].fill(b);
     }
@@ -644,6 +691,10 @@ impl Grid {
         self.cells[i + from..i + to].fill(b);
         if to == self.cols {
             self.wraps[self.cy] = false;
+        }
+        let l = self.links[self.cy];
+        if from < l.c1 as usize && to > l.c0 as usize {
+            self.links[self.cy] = Span::default(); // borrar el texto del enlace lo quita
         }
     }
 
@@ -715,6 +766,7 @@ impl Grid {
                 std::mem::swap(&mut self.cells, &mut self.alt);
                 std::mem::swap(&mut self.wraps, &mut self.alt_wraps);
                 std::mem::swap(&mut self.marks, &mut self.alt_marks);
+                std::mem::swap(&mut self.links, &mut self.alt_links);
                 self.in_alt = on;
                 (self.top, self.bot) = (0, self.rows - 1);
                 if on {
@@ -722,6 +774,7 @@ impl Grid {
                     self.cells.fill(b); // la alterna siempre empieza limpia
                     self.wraps.fill(false);
                     self.marks.fill(0);
+                    self.links.fill(Span::default());
                 } else if m == 1049 {
                     self.restore_cursor(self.saved_alt);
                 }
@@ -833,6 +886,9 @@ impl Perform for Grid {
         } else {
             self.cells[i] = Cell { ch: c, fg, bg, attrs: self.attrs };
         }
+        if self.cur_link != 0 {
+            self.marcar_link(fila, w);
+        }
         self.cx += w;
     }
 
@@ -843,6 +899,7 @@ impl Perform for Grid {
             b'\r' => self.cx = 0,
             0x08 => self.cx = self.cx.min(self.cols - 1).saturating_sub(1), // limpia el wrap pendiente
             b'\t' => self.cx = ((self.cx / 8 + 1) * 8).min(self.cols - 1),
+            7 => self.evento(GridEvent::Bell),
             _ => {}
         }
     }
@@ -867,6 +924,20 @@ impl Perform for Grid {
                     self.title_changed = true;
                 }
             }
+            Some(b"8") => {
+                // OSC 8 ; params ; URI  (el URI puede traer ';': vte lo partió, se vuelve a unir)
+                let uri = p.get(2..).map(|u| u.join(&b';')).unwrap_or_default();
+                self.cur_link = if uri.is_empty() { 0 } else { self.link_id(&uri) };
+            }
+            Some(b"9") => {
+                let body = limpiar(&rest()).unwrap_or_default();
+                self.evento(GridEvent::Notify { title: String::new(), body });
+            }
+            Some(b"777") if p.get(1) == Some(&&b"notify"[..]) => {
+                let t = |i: usize| p.get(i).and_then(|s| limpiar(s)).unwrap_or_default();
+                let body = p.get(3..).map(|b| limpiar(&b.join(&b';')).unwrap_or_default()).unwrap_or_default();
+                self.evento(GridEvent::Notify { title: t(2), body });
+            }
             Some(b"133") if !self.in_alt => {
                 let f = match p.get(1).and_then(|s| s.first()) {
                     Some(b'A') => M_A,
@@ -879,6 +950,15 @@ impl Perform for Grid {
                 self.marks[fila] |= f;
                 if f == M_B {
                     self.input_col = self.cx;
+                    self.cmd_start = Some((self.history.len() + self.cy, self.cx));
+                }
+                if f == M_C {
+                    self.capturar_comando();
+                }
+                if f & M_D != 0 {
+                    let exit = p.get(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok());
+                    let cmd = self.cmd_text.take().unwrap_or_default();
+                    self.evento(GridEvent::CommandDone { cmd, exit });
                 }
                 if f & M_D != 0 && let Some(e) = p.get(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok()) && e >= 0 {
                     self.marks[fila] = self.marks[fila] & 0xff | (e.min(254) as u16 + 1) << 8;
@@ -961,11 +1041,13 @@ impl Perform for Grid {
                         self.cells[i..].fill(b);
                         self.wraps[(self.cy + 1).min(rows)..].fill(false);
                         self.marks[(self.cy + 1).min(rows)..].fill(0);
+                        self.links[(self.cy + 1).min(rows)..].fill(Span::default());
                     }
                     1 => {
                         self.cells[..self.cy * cols].fill(b);
                         self.wraps[..self.cy].fill(false);
                         self.marks[..self.cy].fill(0);
+                        self.links[..self.cy].fill(Span::default());
                         self.clear_row(0, (self.cx + 1).min(cols));
                     }
                     3 => self.clear_history(),
@@ -973,6 +1055,7 @@ impl Perform for Grid {
                         self.cells.fill(b); // 2: toda la pantalla
                         self.wraps.fill(false);
                         self.marks.fill(0);
+                        self.links.fill(Span::default());
                     }
                 }
             }
@@ -1118,6 +1201,56 @@ fn merge_marks(a: u16, b: u16) -> u16 {
 }
 
 impl Grid {
+    fn evento(&mut self, e: GridEvent) {
+        if self.events.len() < EVENTS_MAX {
+            self.events.push(e);
+        }
+    }
+
+    // Texto escrito entre la B y la C (la C llega con el cursor ya en la línea siguiente). Se guarda hasta la D.
+    // shortcut: toma el texto de la pantalla, así que un comando de más filas que la pantalla o ya salido al historial se recorta.
+    fn capturar_comando(&mut self) {
+        let Some(ini) = self.cmd_start.take() else { return };
+        self.norm();
+        let fin = self.history.len() + self.cy - usize::from(self.cx == 0 && self.cy > 0);
+        let t = if fin >= ini.0 { self.text_between(ini, (fin, usize::MAX)).replace('\n', " ") } else { String::new() };
+        self.cmd_text = Some(t.trim().chars().take(OSC_MAX).collect());
+    }
+
+    // Id (índice + 1) de la URI en la tabla; 0 si es inválida o la tabla está llena.
+    fn link_id(&mut self, uri: &[u8]) -> u16 {
+        let Ok(u) = std::str::from_utf8(uri) else { return 0 };
+        if u.len() > URI_MAX || u.chars().any(|c| c.is_control()) {
+            return 0;
+        }
+        if let Some(i) = self.link_uris.iter().rposition(|x| x == u) {
+            return i as u16 + 1;
+        }
+        if self.link_uris.len() >= LINKS_MAX {
+            return 0;
+        }
+        self.link_uris.push(u.to_string());
+        self.link_uris.len() as u16
+    }
+
+    // Anota que las `w` celdas recién escritas en la fila física `fila` pertenecen al enlace activo.
+    fn marcar_link(&mut self, fila: usize, w: usize) {
+        let (c0, c1) = (self.cx as u16, (self.cx + w) as u16);
+        let s = &mut self.links[fila];
+        if s.id == 0 {
+            *s = Span { id: self.cur_link, c0, c1 };
+        } else if s.id == self.cur_link && s.c1 == c0 {
+            s.c1 = c1;
+        }
+    }
+
+    // URI del enlace OSC 8 bajo la celda (línea absoluta, columna), si hay.
+    pub fn link_at(&self, abs: usize, col: usize) -> Option<&str> {
+        let h = self.history.len();
+        let s = if abs < h { *self.hlinks.get(abs)? } else { *self.links.get(abs - h)? };
+        (s.id != 0 && (s.c0 as usize..s.c1 as usize).contains(&col)).then(|| self.link_uris[s.id as usize - 1].as_str())
+    }
+
     // Bloques de comandos de la pantalla principal, de viejo a nuevo (se derivan de las marcas por fila).
     pub fn blocks(&self) -> Vec<Block> {
         let mut v: Vec<Block> = Vec::new();
@@ -1831,6 +1964,78 @@ mod tests {
             let todo = g.text_between((0, 0), (g.history.len() + 1, cols - 1)).trim_end().to_string();
             assert_eq!(todo, format!("x{all}y\n1\n2\n3"), "cols = {cols}");
         }
+    }
+
+    #[test]
+    fn campana_y_notificaciones() {
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, "a\x07\x1b]9;hola mundo\x07\x1b]777;notify;Titulo;cuerpo; con punto y coma\x07\x1b]777;otra;x;y\x07");
+        assert_eq!(g.events, vec![
+            GridEvent::Bell,
+            GridEvent::Notify { title: String::new(), body: "hola mundo".into() },
+            GridEvent::Notify { title: "Titulo".into(), body: "cuerpo; con punto y coma".into() },
+        ]);
+        assert_eq!(row(&g, 0), "a"); // el BEL del final de un OSC no es campana
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, "\x1b]9;x\x1b\\"); // terminado con ST
+        assert_eq!(g.events, vec![GridEvent::Notify { title: String::new(), body: "x".into() }]);
+    }
+
+    #[test]
+    fn eventos_tienen_tope() {
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, &"\x07".repeat(1000));
+        assert_eq!(g.events.len(), EVENTS_MAX);
+    }
+
+    #[test]
+    fn comando_terminado_con_texto_y_codigo() {
+        let mut g = Grid::new(30, 5);
+        feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07git status\r\n\x1b]133;C\x07salida\r\n\x1b]133;D;2\x07");
+        assert_eq!(g.events, vec![GridEvent::CommandDone { cmd: "git status".into(), exit: Some(2) }]);
+        g.events.clear();
+        feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;C\x07\x1b]133;D\x07"); // comando vacío, sin código
+        assert_eq!(g.events, vec![GridEvent::CommandDone { cmd: String::new(), exit: None }]);
+    }
+
+    #[test]
+    fn enlaces_osc8() {
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, "ab\x1b]8;;https://x.dev/a;b\x1b\\link\x1b]8;;\x1b\\cd");
+        assert_eq!(g.link_at(g.history.len(), 1), None);
+        assert_eq!(g.link_at(0, 2), Some("https://x.dev/a;b")); // el ';' del URI se conserva
+        assert_eq!(g.link_at(0, 5), Some("https://x.dev/a;b"));
+        assert_eq!(g.link_at(0, 6), None);
+        // el mismo URI (con otros parámetros) no crece la tabla
+        feed(&mut g, "\r\n\x1b]8;id=1;https://x.dev/a;b\x07z\x1b]8;;\x07q");
+        assert_eq!(g.link_uris, vec!["https://x.dev/a;b"]);
+        assert_eq!(g.link_at(1, 0), Some("https://x.dev/a;b"));
+        assert_eq!(g.link_at(1, 1), None);
+    }
+
+    #[test]
+    fn enlaces_sobreviven_al_scroll_y_la_alterna() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "\x1b]8;;http://a\x07uno\x1b]8;;\x07\r\ndos\r\ntres\r\ncuatro"); // sube `uno` al historial
+        assert_eq!(g.history.len(), 2);
+        assert_eq!(g.link_at(0, 1), Some("http://a"));
+        feed(&mut g, "\x1b[?1049h\x1b[H\x1b]8;;http://b\x07alt\x1b]8;;\x07");
+        assert_eq!(g.link_at(g.history.len(), 1), Some("http://b"));
+        feed(&mut g, "\x1b[?1049l");
+        assert_eq!(g.link_at(g.history.len(), 1), None); // la principal no tiene el de la alterna
+        assert_eq!(g.link_at(0, 1), Some("http://a"));
+        feed(&mut g, "\x1b[2J\x1b[H");
+        assert_eq!(g.link_at(g.history.len(), 0), None);
+    }
+
+    #[test]
+    fn enlace_se_quita_al_borrar_y_reflow_lo_suelta() {
+        let mut g = Grid::new(10, 3);
+        feed(&mut g, "\x1b]8;;http://a\x07uno\x1b]8;;\x07\x1b[2K");
+        assert_eq!(g.link_at(0, 0), None);
+        feed(&mut g, "\x1b]8;;http://a\x07uno\x1b]8;;\x07");
+        g.resize(6, 3);
+        assert_eq!(g.link_at(0, 0), None); // shortcut documentado: el reflow descarta los enlaces
     }
 }
 

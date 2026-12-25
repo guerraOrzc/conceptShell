@@ -53,10 +53,15 @@ pub struct Font {
     fallbacks: Option<Vec<Fuente>>, // se cargan la primera vez que falta un glifo
     px: f32,
     pub cw: usize, // ancho de celda
-    pub ch: usize, // alto de celda
+    pub ch: usize, // alto de celda (con el interlineado ya aplicado)
+    ly: usize,     // desplazamiento vertical del glifo dentro de la celda: centra la línea natural en la celda alta
     ascent: i32,
+    pub line_height: f32, // multiplicador del alto natural de la línea (config `line_height`)
     pub pad: usize, // margen en píxeles alrededor de la grilla
+    pub gap: usize, // separación entre la barra de bloques y la primera columna de texto
+    pub radio: usize, // radio de las esquinas de paleta / paneles flotantes, en píxeles físicos
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
+    pub accent: u32, // color de acento (pestaña activa, selección de paleta, divisor resaltado)
     clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
     emojis: HashMap<(char, usize), Option<Vec<u8>>>, // RGBA por (emoji, celdas de ancho); None = CoreText no lo tiene
     cache: HashMap<char, Glyph>, // rasterizar es caro: lo hacemos una vez por letra (así también se recuerda qué fuente la sirvió)
@@ -73,7 +78,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ascent: 0, pad: 0, bg: crate::grid::BG, clip: None, emojis: HashMap::new(), cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, radio: 0, bg: crate::grid::BG, accent: 0x7c7cf0, clip: None, emojis: HashMap::new(), cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -83,7 +88,9 @@ impl Font {
         let lm = self.font.horizontal_line_metrics(px).unwrap();
         self.px = px;
         self.cw = self.font.metrics('M', px).advance_width.round() as usize;
-        self.ch = lm.new_line_size.ceil() as usize;
+        let nat = lm.new_line_size.ceil() as usize;
+        self.ch = (nat as f32 * self.line_height).round() as usize;
+        self.ly = (self.ch - nat.min(self.ch)) / 2;
         self.ascent = lm.ascent.round() as i32;
         self.cache.clear();
         self.emojis.clear();
@@ -146,7 +153,7 @@ impl Font {
                 if grid.dim > 0 {
                     fg = mezcla(fg, bg, grid.dim); // panel sin foco: texto hacia el fondo
                 }
-                let (ox, oy) = (rect.x + self.pad + x * self.cw, rect.y + self.pad + y * self.ch);
+                let (ox, oy) = (rect.x + self.pad + self.gap + x * self.cw, rect.y + self.pad + y * self.ch);
                 let celdas = if cell.attrs & WIDE != 0 { 2 } else { 1 };
                 if ox + celdas * self.cw > rx1 || oy + self.ch > ry1 {
                     continue; // la celda no cabe en el rect (la grilla aún no se ajustó): no se dibuja
@@ -182,7 +189,7 @@ impl Font {
                 }
                 if cell.attrs & UNDERLINE != 0 {
                     // línea de 1px cerca del fondo de la celda
-                    if let Some(px) = buf.get_mut((oy + self.ch - 2) * width + ox..(oy + self.ch - 2) * width + (ox + self.cw).min(width)) {
+                    if let Some(px) = buf.get_mut((oy + self.ch - self.ly - 2) * width + ox..(oy + self.ch - self.ly - 2) * width + (ox + self.cw).min(width)) {
                         px.fill(fg);
                     }
                 }
@@ -198,7 +205,7 @@ impl Font {
         let (rx1, ry1) = (rect.x + rect.w, rect.y + rect.h);
         let (x1, last) = (rect.x + pad.saturating_sub(1), grid.last_line());
         let x0 = x1.saturating_sub(3).max(rect.x);
-        let sep = [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((self.bg >> s) & 255) * 7 + 255) / 8) << s);
+        let sep = mezcla(self.bg, 0xffffff, 9); // hairline sutil
         let mut pintar = |y: usize, x: std::ops::Range<usize>, c: u32| {
             let (a, z) = (x.start.min(rx1).min(width), x.end.min(rx1).min(width));
             if y >= ry1 || y < rect.y {
@@ -216,7 +223,7 @@ impl Font {
                 continue;
             }
             let color = match b.end.map(|_| b.exit) {
-                None | Some(None) => 0x6e7681,
+                None | Some(None) => 0x565c66,
                 Some(Some(0)) => 0x2ea043,
                 Some(Some(_)) => 0xd13438,
             };
@@ -256,7 +263,7 @@ impl Font {
     }
 
     // `pos` = (x, y, celdas de ancho): un carácter ancho se centra en 2 celdas.
-    fn draw_glyph(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), colors: (u32, u32)) {
+    pub(crate) fn draw_glyph(&mut self, buf: &mut [u32], width: usize, c: char, pos: (usize, usize, usize), colors: (u32, u32)) {
         let ((ox, oy, celdas), (fg, _)) = (pos, colors);
         if !self.cache.contains_key(&c) {
             let g = self.rasterizar(c);
@@ -264,7 +271,7 @@ impl Font {
         }
         let m = &self.cache[&c];
         let ox = if celdas > 1 { ox as i32 + ((celdas * self.cw) as f32 - m.adv).max(0.0) as i32 / 2 } else { ox as i32 };
-        let top = oy as i32 + self.ascent - m.ymin - m.h as i32;
+        let top = oy as i32 + self.ly as i32 + self.ascent - m.ymin - m.h as i32;
         let clip = self.clip;
         for gy in 0..m.h {
             for gx in 0..m.w {
@@ -320,7 +327,7 @@ pub struct PalLayout {
     pub vis: usize,     // filas visibles
 }
 
-fn mezcla(a: u32, b: u32, t: u32) -> u32 {
+pub(crate) fn mezcla(a: u32, b: u32, t: u32) -> u32 {
     [16, 8, 0].iter().fold(0, |acc, &s| acc | ((((a >> s) & 255) * (100 - t) + ((b >> s) & 255) * t) / 100) << s)
 }
 
@@ -330,7 +337,7 @@ impl Font {
         let (rh, y) = (self.ch + 6, h / 10);
         let qh = rh + 6;
         let vis = n.clamp(1, crate::palette::MAX_VIS).min(h.saturating_sub(y + qh) / rh).max(1);
-        PalLayout { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + 4, rh, items_y: y + qh, vis }
+        PalLayout { x: (w - bw) / 2, y, w: bw, h: qh + vis * rh + 8, rh, items_y: y + qh, vis }
     }
 
     // Recuadro centrado arriba: consulta con cursor, resultados con coincidencias resaltadas y atajo a la derecha.
@@ -338,17 +345,10 @@ impl Font {
         let l = self.pal_layout(width, height, p.filtered.len());
         let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275; // tema claro
         let polo = if claro { 0 } else { 0xffffff };
-        let (caja, borde, sel) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35), mezcla(self.bg, polo, 20));
-        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), if claro { 0x0969da } else { 0x58a6ff });
-        let mut rect = |x: usize, y: usize, w: usize, h: usize, c: u32| {
-            for row in buf.chunks_mut(width).skip(y).take(h) {
-                if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
-                    px.fill(c);
-                }
-            }
-        };
-        rect(l.x, l.y, l.w, l.h, borde);
-        rect(l.x + 1, l.y + 1, l.w - 2, l.h - 2, caja);
+        let (caja, borde) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35));
+        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), self.accent);
+        let sel = mezcla(caja, acento, 22);
+        caja_redonda(buf, width, (l.x, l.y, l.w, l.h), self.radio, borde, caja);
         let cols = (l.w.saturating_sub(24)) / self.cw;
         // consulta
         let ty = l.y + 3 + 3;
@@ -392,6 +392,12 @@ impl Font {
                     }
                 };
                 r2(l.x + 1, l.w - 2);
+                // barra de acento a la izquierda de la fila elegida
+                for row in buf.chunks_mut(width).skip(y).take(l.rh) {
+                    if let Some(px) = row.get_mut((l.x + 1).min(width)..(l.x + 3).min(width)) {
+                        px.fill(acento);
+                    }
+                }
             }
             let it = p.item(i);
             let hint: Vec<char> = it.hint.chars().collect();
@@ -422,8 +428,9 @@ impl Font {
         use crate::ai::{AiKind, AiStatus};
         let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
         let polo = if claro { 0 } else { 0xffffff };
-        let (caja, borde, sel) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35), mezcla(self.bg, polo, 20));
-        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), if claro { 0x0969da } else { 0x58a6ff });
+        let (caja, borde) = (mezcla(self.bg, polo, 8), mezcla(self.bg, polo, 35));
+        let (txt, tenue, acento) = (mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50), self.accent);
+        let sel = mezcla(caja, acento, 22);
         let rojo = if claro { 0xcf222e } else { 0xff7b72 };
         let rect = |buf: &mut [u32], x: usize, y: usize, w: usize, h: usize, c: u32| {
             for row in buf.chunks_mut(width).skip(y).take(h) {
@@ -447,8 +454,7 @@ impl Font {
         let (qh, extra) = (rh + 6, if cmd.is_some() { 2 * rh } else { 0 });
         let (bh, x) = (qh + rh + vis * rh + extra + 6, (width - bw) / 2);
         let y = height.saturating_sub(bh + self.ch);
-        rect(buf, x, y, bw, bh, borde);
-        rect(buf, x + 1, y + 1, bw - 2, bh - 2, caja);
+        caja_redonda(buf, width, (x, y, bw, bh), self.radio, borde, caja);
         let tx = x + 12;
         // consulta (modo Command) o título (modo Explain)
         let ty = y + 6;
@@ -493,48 +499,147 @@ impl Font {
     }
 }
 
-// Barra de pestañas (franja 0..alto arriba): una pestaña por título, la activa resaltada, "×" en la activa o bajo el mouse.
+// Rectángulo relleno recortado al buffer.
+fn rect(buf: &mut [u32], width: usize, (x, y, w, h): (usize, usize, usize, usize), c: u32) {
+    for row in buf.chunks_mut(width).skip(y).take(h) {
+        if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
+            px.fill(c);
+        }
+    }
+}
+
+// Caja con borde de 1 px y esquinas redondeadas de radio `radio`, suavizadas por cobertura (distancia con signo al rectángulo redondeado).
+// Fuera de la caja no se toca nada: la esquina deja ver lo de debajo.
+pub(crate) fn caja_redonda(buf: &mut [u32], width: usize, (x, y, w, h): (usize, usize, usize, usize), radio: usize, borde: u32, relleno: u32) {
+    let r = (radio as f32).min(w.min(h) as f32 / 2.0);
+    let (hx, hy) = (w as f32 / 2.0 - r, h as f32 / 2.0 - r);
+    for (j, row) in buf.chunks_mut(width).skip(y).take(h).enumerate() {
+        for i in 0..w {
+            let Some(p) = row.get_mut(x + i) else { break };
+            let (dx, dy) = ((i as f32 + 0.5 - w as f32 / 2.0).abs() - hx, (j as f32 + 0.5 - h as f32 / 2.0).abs() - hy);
+            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r; // <0 dentro
+            let cob = |d: f32| ((0.5 - d).clamp(0.0, 1.0) * 100.0).round() as u32;
+            let (fuera, dentro) = (cob(d), cob(d + 1.0));
+            if fuera > 0 {
+                *p = mezcla(*p, borde, fuera);
+                *p = mezcla(*p, relleno, dentro);
+            }
+        }
+    }
+}
+
+// Qué se pinta en la línea de estado (el texto ya viene armado desde App).
+pub struct Estado<'a> {
+    pub git: &'a str,
+    pub diff: (u32, u32, u32), // líneas añadidas (+, amarillo), quitadas (-, rojo) y archivos sin seguimiento (?)
+    pub cwd: &'a str,
+    pub salida: Option<i32>, // código de salida del último comando del panel con foco
+    pub hora: &'a str,
+    pub aviso: Option<(&'a str, bool)>, // mensaje temporal y si es un error (rojo) o una confirmación (acento)
+}
+
+// Texto git de la línea de estado: "main ↑2 ↓1" (solo lo que no es cero); los conteos +/-/? van aparte, en color.
+pub fn git_texto(g: &crate::session::GitInfo) -> String {
+    let mut t = g.branch.clone();
+    if g.ahead > 0 { t += &format!(" ↑{}", g.ahead) }
+    if g.behind > 0 { t += &format!(" ↓{}", g.behind) }
+    t
+}
+
+// Carpeta con ~ por $HOME, recortada por la izquierda ("…/a/b") si pasa de `max` caracteres.
+pub fn cwd_corto(cwd: &str, home: &str, max: usize) -> String {
+    let t = match cwd.strip_prefix(home) {
+        Some(r) if !home.is_empty() && (r.is_empty() || r.starts_with('/')) => format!("~{r}"),
+        _ => cwd.to_string(),
+    };
+    let n = t.chars().count();
+    if n <= max { t } else { format!("…{}", t.chars().skip(n + 1 - max.max(1)).collect::<String>()) }
+}
+
 impl Font {
-    pub fn draw_tabbar(&mut self, buf: &mut [u32], width: usize, alto: usize, titulos: &[String], activa: usize, hover: Option<usize>) {
+    fn texto_px(&mut self, buf: &mut [u32], width: usize, t: &str, (mut x, y): (usize, usize), colors: (u32, u32)) -> usize {
         use unicode_width::UnicodeWidthChar;
+        for c in t.chars() {
+            let w = c.width().unwrap_or(0);
+            if w > 0 {
+                self.draw_glyph(buf, width, c, (x, y, w), colors);
+                x += w * self.cw;
+            }
+        }
+        x
+    }
+
+    // Barra de pestañas (franja 0..alto): sin traffic lights a la izquierda (`izq` px), etiquetas planas,
+    // la activa con texto claro y subrayado de acento, "×" en la activa o bajo el mouse y "+" al final.
+    pub fn draw_tabbar(&mut self, buf: &mut [u32], width: usize, (alto, izq): (usize, usize), titulos: &[String], activa: usize, hover: Option<usize>) {
         let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
         let polo = if claro { 0 } else { 0xffffff };
-        let (fondo_act, borde, txt, tenue) = (mezcla(self.bg, polo, 12), mezcla(self.bg, polo, 20), mezcla(self.bg, polo, 90), mezcla(self.bg, polo, 50));
-        fn rect(buf: &mut [u32], width: usize, x: usize, y: usize, w: usize, h: usize, c: u32) {
-            for row in buf.chunks_mut(width).skip(y).take(h) {
-                if let Some(px) = row.get_mut(x.min(width)..(x + w).min(width)) {
-                    px.fill(c);
-                }
-            }
-        }
-        let n = titulos.len();
-        let tw = crate::tabbar::ancho_tab(width, n, self.cw);
+        let (borde, txt, tenue) = (mezcla(self.bg, polo, 10), mezcla(self.bg, polo, 92), mezcla(self.bg, polo, 45));
+        rect(buf, width, (0, 0, width, alto), self.bg);
+        let tw = crate::tabbar::ancho_tab(width.saturating_sub(izq + crate::tabbar::MAS * self.cw), titulos.len(), self.cw);
         let ty = alto.saturating_sub(self.ch) / 2;
+        let grosor = (self.ch / 10).max(2);
         for (i, t) in titulos.iter().enumerate() {
-            let x = i * tw;
-            let (fondo, fg) = if i == activa { (fondo_act, txt) } else { (self.bg, tenue) };
-            rect(buf, width, x, 0, tw, alto, fondo);
-            if i > 0 {
-                rect(buf, width, x, 0, 1, alto, borde); // separador entre pestañas
-            }
-            let max = (tw / self.cw).saturating_sub(crate::tabbar::CERRAR + 1);
-            let mut cx = x + self.cw;
-            for c in crate::tabbar::truncar(t, max).chars() {
-                let w = c.width().unwrap_or(0);
-                if w > 0 {
-                    self.draw_glyph(buf, width, c, (cx, ty, w), (fg, fondo));
-                    cx += w * self.cw;
-                }
+            let x = izq + i * tw;
+            let fg = if i == activa { txt } else if hover == Some(i) { mezcla(self.bg, polo, 70) } else { tenue };
+            let max = (tw / self.cw).saturating_sub(crate::tabbar::CERRAR + 2);
+            let etiqueta = crate::tabbar::truncar(t, max);
+            let fin = self.texto_px(buf, width, &etiqueta, (x + self.cw, ty), (fg, self.bg));
+            if i == activa {
+                rect(buf, width, (x + self.cw, alto.saturating_sub(grosor + 1), fin - (x + self.cw), grosor), self.accent);
             }
             if i == activa || hover == Some(i) {
-                let ex = x + tw - crate::tabbar::CERRAR * self.cw;
-                self.draw_glyph(buf, width, '×', (ex, ty, 1), (fg, fondo));
+                self.draw_glyph(buf, width, '×', (x + tw - crate::tabbar::CERRAR * self.cw, ty, 1), (fg, self.bg));
             }
         }
-        let alto_borde = alto.saturating_sub(1);
-        for row in buf.chunks_mut(width).skip(alto_borde).take(1) {
-            row.fill(borde); // línea inferior de la barra
+        self.draw_glyph(buf, width, '+', (izq + titulos.len() * tw + self.cw, ty, 1), (tenue, self.bg));
+        rect(buf, width, (0, alto.saturating_sub(1), width, 1), borde); // línea inferior de la barra
+    }
+
+    // Línea de estado (franja y..y+alto): git y carpeta a la izquierda; código de salida y hora a la derecha.
+    pub fn draw_status(&mut self, buf: &mut [u32], width: usize, (y, alto): (usize, usize), e: &Estado) {
+        let claro = ((self.bg >> 16) & 255) * 3 + ((self.bg >> 8) & 255) * 6 + (self.bg & 255) > 1275;
+        let polo = if claro { 0 } else { 0xffffff };
+        let (borde, tenue) = (mezcla(self.bg, polo, 10), mezcla(self.bg, polo, 50));
+        let rojo = if claro { 0xcf222e } else { 0xff7b72 };
+        rect(buf, width, (0, y, width, alto), self.bg);
+        rect(buf, width, (0, y, width, 1), borde);
+        let ty = y + alto.saturating_sub(self.ch) / 2;
+        // derecha: hora y, a su izquierda, el código de salida
+        let mut der = width.saturating_sub(self.cw * 2 + self.pad);
+        let hx = der.saturating_sub(e.hora.chars().count() * self.cw);
+        self.texto_px(buf, width, e.hora, (hx, ty), (tenue, self.bg));
+        der = hx;
+        let mut limite = der;
+        if let Some(c) = e.salida {
+            let t = if c == 0 { "ok".to_string() } else { format!("exit {c}") };
+            let x = der.saturating_sub((t.chars().count() + 3) * self.cw);
+            self.texto_px(buf, width, &t, (x, ty), (if c == 0 { tenue } else { rojo }, self.bg));
+            limite = x;
         }
+        // izquierda: git (acento) y carpeta, recortada para no pisar lo de la derecha
+        let mut x = self.pad + self.cw;
+        let cabe = |x: usize, cw: usize| limite.saturating_sub(x + 2 * cw) / cw;
+        // un aviso (config recargada o con errores) ocupa el sitio de git y carpeta
+        if let Some((t, error)) = e.aviso {
+            let t: String = t.chars().take(cabe(x, self.cw)).collect();
+            self.texto_px(buf, width, &t, (x, ty), (if error { rojo } else { self.accent }, self.bg));
+            return;
+        }
+        if !e.git.is_empty() {
+            let g: String = e.git.chars().take(cabe(x, self.cw)).collect();
+            x = self.texto_px(buf, width, &g, (x, ty), (self.accent, self.bg));
+            let (amarillo, rojo_diff) = if claro { (0x986801, 0xcf222e) } else { (0xe5c07b, 0xe06c75) };
+            for (n, pref, c) in [(e.diff.0, '+', amarillo), (e.diff.1, '-', rojo_diff), (e.diff.2, '?', tenue)] {
+                if n > 0 {
+                    x = self.texto_px(buf, width, &format!(" {pref}{n}"), (x, ty), (c, self.bg));
+                }
+            }
+            x += 2 * self.cw;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let c = cwd_corto(e.cwd, &home, cabe(x, self.cw));
+        self.texto_px(buf, width, &c, (x, ty), (tenue, self.bg));
     }
 }
 
@@ -543,6 +648,60 @@ mod tests {
     use super::*;
 
     // Regresión: la celda SPACER no debe pintar su fondo encima de la mitad derecha del carácter ancho.
+    #[test]
+    fn estado_textos() {
+        use crate::session::GitInfo;
+        let g = GitInfo { branch: "main".into(), ahead: 2, behind: 0, staged: 1, dirty: 1, untracked: 1, added: 3, removed: 1 };
+        assert_eq!(git_texto(&g), "main ↑2");
+        assert_eq!(git_texto(&GitInfo { branch: "dev".into(), ..Default::default() }), "dev");
+        assert_eq!(cwd_corto("/Users/a/dev/x", "/Users/a", 40), "~/dev/x");
+        assert_eq!(cwd_corto("/Users/ab/x", "/Users/a", 40), "/Users/ab/x"); // el prefijo debe terminar en `/`
+        assert_eq!(cwd_corto("/Users/a", "/Users/a", 40), "~");
+        assert_eq!(cwd_corto("/aaa/bbb/ccc", "/h", 6), "…b/ccc");
+    }
+
+    #[test]
+    fn barra_y_estado_dibujan() {
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        let (w, h) = (1200, 300);
+        let mut buf = vec![0u32; w * h];
+        f.draw_tabbar(&mut buf, w, (70, 156), &["uno".into(), "dos".into()], 0, None);
+        assert!(buf[..156].iter().all(|&p| p == f.bg), "la zona de los semáforos queda vacía");
+        assert!(buf[..70 * w].contains(&f.accent), "falta el subrayado de acento");
+        let e = Estado { git: "main ↑1", diff: (12, 4, 2), cwd: "/tmp", salida: Some(2), hora: "12:34", aviso: None };
+        f.draw_status(&mut buf, w, (h - 48, 48), &e);
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == f.accent), "falta el texto git");
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xff7b72), "falta el código de salida en rojo");
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xe5c07b), "falta el +N amarillo");
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xe06c75), "falta el -N rojo");
+        // con aviso, el git desaparece y el texto sale en rojo
+        let mut buf = vec![0u32; w * h];
+        f.draw_status(&mut buf, w, (h - 48, 48), &Estado { aviso: Some(("unknown key `x`", true)), ..e });
+        assert!(buf[(h - 48) * w..].iter().any(|&p| p == 0xff7b72) && !buf[(h - 48) * w..].iter().any(|&p| p == f.accent));
+    }
+
+    #[test]
+    fn caja_redonda_suaviza_esquinas() {
+        let (w, bg, borde, relleno) = (40, 0x101010, 0xffffff, 0x404040);
+        let mut buf = vec![bg; w * 30];
+        caja_redonda(&mut buf, w, (0, 0, 40, 30), 8, borde, relleno);
+        assert_eq!(buf[0], bg, "la esquina no se pinta");
+        assert_eq!(buf[15 * w + 20], relleno, "el centro es el relleno");
+        assert_eq!(buf[15 * w], borde, "el borde recto es opaco");
+        let arco = buf[2 * w + 2];
+        assert!(arco != bg && arco != borde && arco != relleno, "el arco es una mezcla: {arco:06x}");
+    }
+
+    #[test]
+    fn interlineado_centra_el_glifo() {
+        let mut f = Font::new("/System/Library/Fonts/Menlo.ttc", 0, 28.0);
+        let nat = f.ch;
+        f.line_height = 1.5;
+        f.set_px(28.0);
+        assert_eq!(f.ch, (nat as f32 * 1.5).round() as usize);
+        assert_eq!(f.ly, (f.ch - nat) / 2);
+    }
+
     #[test]
     fn mezcla_porcentaje() {
         assert_eq!(mezcla(0xffffff, 0x000000, 0), 0xffffff);
@@ -662,7 +821,7 @@ impl Font {
         let polo = if claro { 0 } else { 0xffffff };
         for (ruta, dir, g) in divs {
             let es_hot = hot == Some(ruta.as_slice());
-            let (color, grosor) = if es_hot { (if claro { 0x0969da } else { 0x58a6ff }, 2) } else { (mezcla(self.bg, polo, 18), 1) };
+            let (color, grosor) = if es_hot { (self.accent, 2) } else { (mezcla(self.bg, polo, 18), 1) };
             let l = match dir {
                 crate::layout::Dir::Horizontal => Rect { x: g.x + g.w.saturating_sub(grosor) / 2, w: grosor.min(g.w), ..*g },
                 crate::layout::Dir::Vertical => Rect { y: g.y + g.h.saturating_sub(grosor) / 2, h: grosor.min(g.h), ..*g },

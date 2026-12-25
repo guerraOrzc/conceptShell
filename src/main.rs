@@ -1,11 +1,16 @@
 mod ai;
 mod aipanel;
+mod bg;
 mod config;
 mod emoji;
+mod git;
+mod links;
 mod gpu;
 mod grid;
 mod input;
 mod layout;
+mod notify;
+mod overlay;
 mod palette;
 mod pty;
 mod render;
@@ -22,10 +27,16 @@ use winit::event::{KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key, NamedKey};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::ModifiersState;
+use winit::platform::macos::WindowAttributesExtMacOS;
 use winit::window::{Window, WindowId};
 use std::time::{Duration, Instant};
 use winit::event_loop::ControlFlow;
 
+const GAP_LOGICO: f64 = 6.0; // hueco entre la barra de bloques y la primera columna, px lógicos
+const RADIO_LOGICO: f64 = 8.0; // esquinas de la paleta y los paneles flotantes, px lógicos
+const BARRA_LOGICA: f64 = 36.0; // alto de la barra de pestañas en px lógicos
+const ESTADO_LOGICO: f64 = 24.0; // alto de la línea de estado
+const SEMAFOROS_LOGICOS: f64 = 78.0; // ancho que dejan los semáforos de macOS a la izquierda de la barra
 const BLINK: Duration = Duration::from_millis(530);
 // Tiempo máximo parseando antes de dibujar un frame.
 const BUDGET: Duration = Duration::from_millis(8);
@@ -53,7 +64,10 @@ struct App {
     tabs: Vec<Tab>,                       // cada pestaña es un árbol de paneles (layout.rs)
     active: usize,                        // pestaña visible
     sessions: HashMap<PaneId, Session>,   // un terminal por panel, de todas las pestañas
-    tab_bar_height: usize,                // franja reservada arriba para la barra de pestañas (px; 0 = sin barra)
+    tab_bar_height: usize,                // franja reservada arriba para la barra de pestañas y los semáforos (px)
+    status_height: usize,                 // franja reservada abajo para la línea de estado (px; 0 = desactivada)
+    chrome_sig: u64,                      // huella de lo que pintan la barra y la línea de estado: si cambia, se sube el frame entero
+    minuto: u64,                          // minuto (epoch) de la hora mostrada: al cambiar se redibuja la línea de estado
     win_focus: bool,                      // la ventana tiene el foco
     drag_pane: Option<PaneId>,            // panel donde empezó un arrastre de selección
     drag_div: Option<layout::Divisor>,    // divisor que se está arrastrando
@@ -72,17 +86,41 @@ struct App {
     ai: ai::Ai,
     ai_panel: aipanel::Panel,
     ai_tick: Instant, // próximo redibujo para animar "Thinking…"
+    git: git::Refresh,       // `git status` de fondo por panel
+    overlay: overlay::Overlay, // popup genérico de lista (lanzador, historial…)
+    cfg_mtime: Option<std::time::SystemTime>, // fecha del config cuando se cargó: al volver el foco, si cambió se recarga
+    aviso: Option<(String, bool, Instant)>,   // mensaje temporal de la línea de estado: texto, ¿error?, hasta cuándo
+    avisos_ini: Vec<String>,                  // avisos del config de arranque, se muestran cuando ya hay ventana
 }
 
+const AVISO_SEG: u64 = 8; // cuánto dura un aviso en la línea de estado
+
 // Columnas y filas que caben en `w`x`h` píxeles dejando `pad` de margen por cada lado.
-fn celdas(w: usize, h: usize, pad: usize, cw: usize, ch: usize) -> (usize, usize) {
-    ((w.saturating_sub(2 * pad) / cw).max(1), (h.saturating_sub(2 * pad) / ch).max(1))
+fn celdas(w: usize, h: usize, (pad, gap): (usize, usize), cw: usize, ch: usize) -> (usize, usize) {
+    ((w.saturating_sub(2 * pad + gap) / cw).max(1), (h.saturating_sub(2 * pad) / ch).max(1))
 }
 
 // Píxel -> (columna, fila), restando el margen y sin salirse de la grilla.
-fn pixel_a_celda(pos: (f64, f64), pad: usize, cw: usize, ch: usize, cols: usize, rows: usize) -> (usize, usize) {
-    let f = |v: f64, d: usize, n: usize| ((v - pad as f64).max(0.0) as usize / d).min(n - 1);
-    (f(pos.0, cw, cols), f(pos.1, ch, rows))
+fn pixel_a_celda(pos: (f64, f64), (pad, gap): (usize, usize), cw: usize, ch: usize, cols: usize, rows: usize) -> (usize, usize) {
+    let f = |v: f64, o: usize, d: usize, n: usize| ((v - o as f64).max(0.0) as usize / d).min(n - 1);
+    (f(pos.0, pad + gap, cw, cols), f(pos.1, pad, ch, rows))
+}
+
+// Minuto actual (epoch, para detectar el cambio), segundos que faltan para el siguiente y "HH:MM" en hora local.
+fn hora_local() -> (u64, u64) {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (s / 60, 60 - s % 60)
+}
+
+fn hhmm() -> String {
+    // shortcut: localtime_r por minuto basta; si hiciera falta soportar otro formato de hora, mover a config
+    let t = unsafe {
+        let s = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&s, &mut tm);
+        tm
+    };
+    format!("{:02}:{:02}", t.tm_hour, t.tm_min)
 }
 
 impl App {
@@ -109,7 +147,8 @@ impl App {
     fn area(&self) -> Option<Rect> {
         let s = self.ready.as_ref()?.window.inner_size();
         let top = self.tab_bar_height.min(s.height as usize);
-        Some(Rect { x: 0, y: top, w: s.width as usize, h: s.height as usize - top })
+        let bot = self.status_height.min(s.height as usize - top);
+        Some(Rect { x: 0, y: top, w: s.width as usize, h: s.height as usize - top - bot })
     }
 
     // Rectángulos de los paneles de la pestaña activa.
@@ -120,16 +159,15 @@ impl App {
     // Recalcula columnas/filas de TODOS los paneles (de todas las pestañas) según su rectángulo y avisa a sus shells.
     // Se llama al cambiar el tamaño de la ventana, la fuente, la escala o la disposición.
     fn relayout(&mut self) {
-        // la barra de pestañas solo existe con 2 o más
-        if let Some(r) = &self.ready {
-            self.tab_bar_height = if self.tabs.len() > 1 { r.font.ch * 3 / 2 } else { 0 };
-        }
+        // la barra de pestañas (lleva los semáforos) siempre existe; la línea de estado según el config
+        self.tab_bar_height = (BARRA_LOGICA * self.scale).round() as usize;
+        self.status_height = if self.cfg.status_line { (ESTADO_LOGICO * self.scale).round() as usize } else { 0 };
         let Some(area) = self.area() else { return };
         let Some(r) = &mut self.ready else { return };
         for tab in &self.tabs {
             for (id, rect) in layout::visibles(tab, area, self.zoom) {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    let (cols, rows) = celdas(rect.w, rect.h, r.font.pad, r.font.cw, r.font.ch);
+                    let (cols, rows) = celdas(rect.w, rect.h, (r.font.pad, r.font.gap), r.font.cw, r.font.ch);
                     s.resize(cols, rows);
                 }
             }
@@ -141,16 +179,70 @@ impl App {
     fn aplicar_fuente(&mut self, scale: f64) {
         self.scale = scale;
         let Some(r) = &mut self.ready else { return };
+        r.font.line_height = self.cfg.line_height;
+        r.font.bg = self.cfg.background.unwrap_or(grid::BG);
+        r.font.accent = self.cfg.accent;
         r.font.set_px(self.size * scale as f32);
         r.font.pad = (self.cfg.padding as f64 * scale).round() as usize;
+        r.font.gap = (GAP_LOGICO * scale).round() as usize;
+        r.font.radio = (RADIO_LOGICO * scale).round() as usize;
         self.relayout();
+        self.redraw();
+    }
+
+    // Vuelve a leer el config y aplica en vivo todo lo que se puede. `forzar` (paleta) recarga aunque el mtime no cambie.
+    // `shell` solo afecta a los paneles nuevos. El tamaño de fuente (Cmd +/-) se conserva salvo que `font_size` haya cambiado en el archivo.
+    fn recargar_config(&mut self, forzar: bool) {
+        let ahora = config::mtime();
+        if !forzar && !config::cambio(self.cfg_mtime, ahora) {
+            return;
+        }
+        self.cfg_mtime = ahora;
+        let (nueva, mut avisos) = config::load();
+        let vieja = std::mem::replace(&mut self.cfg, nueva);
+        let c = &self.cfg;
+        if c.font_size != vieja.font_size {
+            self.size = c.font_size;
+        }
+        self.ai.configurar(c);
+        for s in self.sessions.values_mut() {
+            s.grid.pal = c.palette; // paleta: solo para lo que se escriba de ahora en adelante
+            s.grid.set_default_colors(c.foreground.unwrap_or(grid::FG), c.background.unwrap_or(grid::BG));
+        }
+        if (&c.font_path, c.font_index) != (&vieja.font_path, vieja.font_index)
+            && let Some(r) = &mut self.ready
+        {
+            r.font = render::Font::new(&c.font_path, c.font_index, self.size * self.scale as f32);
+        }
+        self.aplicar_fuente(self.scale); // interlineado, margen, acento y fondo; relayout (línea de estado) y redibujo
+        self.reset_blink();
+        let ok = avisos.is_empty();
+        if ok && forzar {
+            avisos.push("config reloaded".into());
+        }
+        self.avisar(avisos, !ok);
+    }
+
+    // Muestra los avisos en la línea de estado unos segundos (y en un popup si la línea de estado está desactivada).
+    fn avisar(&mut self, msgs: Vec<String>, error: bool) {
+        if msgs.is_empty() {
+            return;
+        }
+        for m in &msgs {
+            eprintln!("config: {m}");
+        }
+        if self.status_height == 0 && self.ready.is_some() {
+            let filas = msgs.iter().map(|m| overlay::Fila { label: m.clone(), hint: String::new() }).collect();
+            self.overlay.abrir("config", "Config", filas, false);
+        }
+        self.aviso = Some((msgs.join(" · "), error, Instant::now() + Duration::from_secs(AVISO_SEG)));
         self.redraw();
     }
 
     // Crea la sesión de un panel que ocupará `rect`.
     fn crear_sesion(&self, rect: Rect, cwd: Option<std::path::PathBuf>) -> Option<Session> {
         let f = &self.ready.as_ref()?.font;
-        let (c, r) = celdas(rect.w, rect.h, f.pad, f.cw, f.ch);
+        let (c, r) = celdas(rect.w, rect.h, (f.pad, f.gap), f.cw, f.ch);
         let colors = (self.cfg.foreground.unwrap_or(grid::FG), self.cfg.background.unwrap_or(grid::BG));
         let mut s = Session::new(c, r, &self.cfg.shell, colors, cwd, self.proxy.clone());
         s.grid.pal = self.cfg.palette;
@@ -165,6 +257,7 @@ impl App {
         }
         self.reset_blink();
         self.actualizar_titulo();
+        self.git_pedir(self.foco());
         self.redraw();
     }
 
@@ -277,7 +370,7 @@ impl App {
         let (x, y) = self.mouse_pos;
         if let Some(d) = self.drag_div.clone() {
             let (Some(area), Some(r)) = (self.area(), &self.ready) else { return };
-            let min = (2 * r.font.cw + 2 * r.font.pad, r.font.ch + 2 * r.font.pad);
+            let min = (2 * r.font.cw + 2 * r.font.pad + r.font.gap, r.font.ch + 2 * r.font.pad);
             let tab = &mut self.tabs[self.active];
             if let Some(ratio) = layout::ratio_en(tab, area, &d, x, y) {
                 layout::set_ratio(tab, area, &d, ratio, min);
@@ -342,6 +435,9 @@ impl App {
                 let Some(s) = self.sessions.get_mut(&id) else { continue };
                 let (n, queda) = s.pump();
                 total += n;
+                if n > 0 {
+                    self.sesion_eventos(id);
+                }
                 if n > 0 && id == self.foco() {
                     self.reset_blink();
                 }
@@ -355,6 +451,7 @@ impl App {
                 break;
             }
         }
+        self.git_recoger();
         self.actualizar_titulo();
         dbg(format_args!("pump bytes={total} dur={:?}", t_ev.elapsed()));
     }
@@ -384,17 +481,26 @@ impl App {
 
 impl ApplicationHandler<()> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let attrs = Window::default_attributes().with_title("conceptShell").with_inner_size(LogicalSize::new(800, 500));
+        // barra de título transparente y contenido a pantalla completa: los semáforos quedan dentro de la barra de pestañas
+        let attrs = Window::default_attributes().with_title("conceptShell").with_inner_size(LogicalSize::new(800, 500))
+            .with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
         let window = Arc::new(el.create_window(attrs).unwrap());
         let gpu = gpu::Gpu::new(window.clone());
         self.scale = window.scale_factor();
         let mut font = render::Font::new(&self.cfg.font_path, self.cfg.font_index, self.size * self.scale as f32);
+        font.line_height = self.cfg.line_height;
+        font.set_px(self.size * self.scale as f32); // otra vez: ahora con el interlineado
         font.pad = (self.cfg.padding as f64 * self.scale).round() as usize;
+        font.gap = (GAP_LOGICO * self.scale).round() as usize;
+        font.radio = (RADIO_LOGICO * self.scale).round() as usize;
         font.bg = self.cfg.background.unwrap_or(grid::BG);
+        font.accent = self.cfg.accent;
         self.ready = Some(Ready { window, gpu, font });
         if self.tabs.is_empty() {
             self.new_tab();
         }
+        let ini = std::mem::take(&mut self.avisos_ini);
+        self.avisar(ini, true);
     }
 
     // Hay salida de algún shell (o terminó): solo pedimos un redibujo. El parseo se hace en `pump`, dentro del
@@ -426,12 +532,34 @@ impl ApplicationHandler<()> for App {
             }
             next = Some(next.map_or(self.ai_tick, |n| n.min(self.ai_tick)));
         }
+        // el aviso caduca: un despertar justo al vencer
+        if let Some((_, _, hasta)) = &self.aviso {
+            if Instant::now() >= *hasta {
+                self.aviso = None;
+                self.redraw();
+            } else {
+                next = Some(next.map_or(*hasta, |n| n.min(*hasta)));
+            }
+        }
+        // reloj de la línea de estado: un despertar por minuto (con temporizador, nunca re-avisando en bucle)
+        if self.cfg.status_line && !self.tabs.is_empty() {
+            let (min, falta) = hora_local();
+            if min != self.minuto {
+                self.minuto = min;
+                self.redraw();
+            }
+            let prox = Instant::now() + Duration::from_secs(falta.max(1));
+            next = Some(next.map_or(prox, |n| n.min(prox)));
+        }
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if self.tabs.is_empty() {
             return;
+        }
+        if self.overlay_evento(&event) {
+            return; // overlay genérico abierto: se queda con teclas y mouse (cerrado no toca nada)
         }
         if self.paleta_evento(el, &event) {
             return; // Cmd+P, o la paleta abierta se queda con teclas y mouse
@@ -457,6 +585,10 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Focused(f) => {
                 self.win_focus = f;
+                if f {
+                    self.recargar_config(false); // editaste el config en otro programa y volviste
+                    self.git_pedir(self.foco());
+                }
                 self.reset_blink();
                 self.redraw();
             }
@@ -508,8 +640,8 @@ impl ApplicationHandler<()> for App {
                 r.gpu.resize(size.width, size.height);
                 let t = Instant::now();
                 let (win_focus, foco, dim) = (self.win_focus, self.tabs[self.active].focus, self.cfg.dim_inactive);
-                // varios paneles (o barra): los huecos entre ellos se pintan con el fondo
-                if paneles.len() > 1 || self.tab_bar_height > 0 {
+                // varios paneles: los huecos entre ellos se pintan con el fondo (la barra y la línea de estado pintan su franja)
+                if paneles.len() > 1 {
                     r.gpu.buf.fill(r.font.bg);
                 }
                 for &(id, rect) in &paneles {
@@ -519,15 +651,34 @@ impl ApplicationHandler<()> for App {
                     s.grid.dim = if paneles.len() > 1 && win_focus && id != foco { (dim * 100.0).round() as u32 } else { 0 };
                     r.font.draw(&mut r.gpu.buf, size.width as usize, rect, &s.grid);
                 }
-                if self.tab_bar_height > 0 {
-                    let titulos: Vec<String> = self.tabs.iter().map(|t| self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo())).collect();
-                    let hover = (self.mouse_pos.1 < self.tab_bar_height as f64)
-                        .then(|| match tabbar::hit(self.mouse_pos.0, size.width as usize, titulos.len(), r.font.cw) {
-                            tabbar::Hit::Tab(i) | tabbar::Hit::Cerrar(i) => Some(i),
-                            tabbar::Hit::Vacio => None,
-                        })
-                        .flatten();
-                    r.font.draw_tabbar(&mut r.gpu.buf, size.width as usize, self.tab_bar_height, &titulos, self.active, hover);
+                let titulos: Vec<String> = self.tabs.iter().map(|t| self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo())).collect();
+                let izq = (SEMAFOROS_LOGICOS * self.scale).round() as usize;
+                let hover = (self.mouse_pos.1 < self.tab_bar_height as f64)
+                    .then(|| match tabbar::hit(self.mouse_pos.0, size.width as usize, titulos.len(), r.font.cw, izq) {
+                        tabbar::Hit::Tab(i) | tabbar::Hit::Cerrar(i) => Some(i),
+                        tabbar::Hit::Nuevo | tabbar::Hit::Vacio => None,
+                    })
+                    .flatten();
+                r.font.draw_tabbar(&mut r.gpu.buf, size.width as usize, (self.tab_bar_height, izq), &titulos, self.active, hover);
+                let mut sig = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(&(&titulos, self.active, hover, size.width, size.height, self.win_focus), &mut sig);
+                if self.status_height > 0 {
+                    let s = &self.sessions[&foco];
+                    let git = s.git.as_ref().map(render::git_texto).unwrap_or_default();
+                    let cwd = s.cwd().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    // código del último comando terminado del panel con foco (marcas OSC 133 D)
+                    let salida = s.grid.blocks().iter().rev().find_map(|b| b.end.and(b.exit));
+                    let hora = hhmm();
+                    let diff = s.git.as_ref().map_or((0, 0, 0), |g| (g.added, g.removed, g.untracked));
+                    let aviso = self.aviso.as_ref().map(|(t, e, _)| (t.as_str(), *e));
+                    std::hash::Hash::hash(&(&git, diff, &cwd, salida, &hora, aviso), &mut sig);
+                    let e = render::Estado { git: &git, diff, cwd: &cwd, salida, hora: &hora, aviso };
+                    r.font.draw_status(&mut r.gpu.buf, size.width as usize, (size.height as usize - self.status_height, self.status_height), &e);
+                }
+                let sig = std::hash::Hasher::finish(&sig);
+                if sig != self.chrome_sig {
+                    self.chrome_sig = sig;
+                    r.gpu.invalidar(); // la barra o la línea de estado cambiaron: se sube el frame entero
                 }
                 if !divs.is_empty() {
                     r.font.draw_dividers(&mut r.gpu.buf, size.width as usize, &divs, self.hot_div.as_deref());
@@ -535,6 +686,10 @@ impl ApplicationHandler<()> for App {
                 if self.palette.open {
                     r.font.draw_palette(&mut r.gpu.buf, size.width as usize, size.height as usize, &self.palette);
                     r.gpu.invalidar(); // el recuadro tapa filas que la grilla considera limpias
+                }
+                if self.overlay.open {
+                    r.font.draw_overlay(&mut r.gpu.buf, size.width as usize, size.height as usize, &self.overlay);
+                    r.gpu.invalidar();
                 }
                 if self.ai_panel.open {
                     self.ai_panel.snap = self.ai.snapshot(); // se relee en cada frame mientras está abierto
@@ -555,8 +710,6 @@ impl ApplicationHandler<()> for App {
                 }
                 if paneles.len() > 1 {
                     r.gpu.invalidar();
-                } else if self.tab_bar_height > 0 {
-                    filas = 0..filas.end.max(self.tab_bar_height); // la barra de pestañas vive en esa franja
                 }
                 let n = filas.len();
                 let Some((acquire, gpu)) = r.gpu.present(filas) else { return };
@@ -575,12 +728,17 @@ impl ApplicationHandler<()> for App {
 
 fn main() {
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let cfg = config::load();
+    let (cfg, avisos_ini) = config::load();
     let mut app = App {
         proxy: event_loop.create_proxy(),
         ai: ai::Ai::new(&cfg, event_loop.create_proxy()),
         ai_panel: Default::default(),
         ai_tick: Instant::now(),
+        git: git::Refresh::new(event_loop.create_proxy()),
+        overlay: Default::default(),
+        cfg_mtime: config::mtime(),
+        aviso: None,
+        avisos_ini,
         size: cfg.font_size,
         scale: 1.0,
         cfg,
@@ -589,6 +747,9 @@ fn main() {
         active: 0,
         sessions: HashMap::new(),
         tab_bar_height: 0,
+        status_height: 0,
+        chrome_sig: 0,
+        minuto: 0,
         win_focus: true,
         drag_pane: None,
         drag_div: None,
@@ -640,7 +801,7 @@ impl App {
         let rect = self.paneles().into_iter().find(|p| p.0 == id)?.1;
         let g = &self.sessions.get(&id)?.grid;
         let pos = (self.mouse_pos.0 - rect.x as f64, self.mouse_pos.1 - rect.y as f64);
-        let (x, y) = pixel_a_celda(pos, r.font.pad, r.font.cw, r.font.ch, g.cols, g.rows);
+        let (x, y) = pixel_a_celda(pos, (r.font.pad, r.font.gap), r.font.cw, r.font.ch, g.cols, g.rows);
         Some((g.abs_line(y), x))
     }
 
@@ -684,6 +845,10 @@ impl App {
                 return true;
             }
             let Key::Character(c) = &ev.logical_key else { return false };
+            if let Some(a) = palette::atajo_nuevo(&c.to_lowercase(), self.mods.shift_key()) {
+                self.lanzar(a);
+                return true;
+            }
             match c.to_lowercase().as_str() {
                 "t" => self.new_tab(),
                 "w" => self.close_pane(self.foco()),
@@ -747,7 +912,10 @@ impl App {
     fn clic_barra(&mut self, medio: bool) {
         let Some(r) = &self.ready else { return };
         let w = r.window.inner_size().width as usize;
-        match tabbar::hit(self.mouse_pos.0, w, self.tabs.len(), r.font.cw) {
+        let izq = (SEMAFOROS_LOGICOS * self.scale).round() as usize;
+        match tabbar::hit(self.mouse_pos.0, w, self.tabs.len(), r.font.cw, izq) {
+            tabbar::Hit::Nuevo if !medio => self.new_tab(),
+            tabbar::Hit::Nuevo => {}
             tabbar::Hit::Tab(i) if medio => self.cerrar_tab(i),
             tabbar::Hit::Tab(i) => self.select_tab(i),
             tabbar::Hit::Cerrar(i) => self.cerrar_tab(i),
@@ -757,6 +925,11 @@ impl App {
                     self.new_tab();
                 } else {
                     self.barra_clic = Some(ahora);
+                    // el hueco de la barra arrastra la ventana
+                    // shortcut: el doble clic crea pestaña (no hace zoom como el nativo); cambiar si se prefiere zoom
+                    if let Some(r) = &self.ready {
+                        let _ = r.window.drag_window();
+                    }
                 }
             }
             tabbar::Hit::Vacio => {}
@@ -838,8 +1011,13 @@ impl App {
         let Some((id, rect)) = self.panel_bajo_mouse() else { return };
         self.enfocar(id);
         let Some(p) = self.pos_abs(id) else { return };
-        let Some(pad) = self.ready.as_ref().map(|r| r.font.pad) else { return };
+        let Some(pad) = self.ready.as_ref().map(|r| r.font.pad + r.font.gap) else { return };
         let sup = self.mods.super_key();
+        // Cmd+clic sobre un enlace (OSC 8) lo abre; si no hay enlace sigue la selección de bloque de siempre
+        if sup && let Some(u) = self.enlace_en(id) {
+            links::abrir(&u);
+            return;
+        }
         let s = self.sessions.get_mut(&id).unwrap();
         // clic en la barra del bloque (margen izquierdo) o Cmd+clic dentro de él: selecciona su salida
         let en_barra = self.mouse_pos.0 - (rect.x as f64) < pad as f64;
@@ -870,15 +1048,17 @@ mod tests {
     #[test]
     fn mouse_con_margen() {
         // margen 10, celda 8x16: el píxel (10,10) es la celda (0,0); (18,26) la (1,1)
-        assert_eq!(pixel_a_celda((10.0, 10.0), 10, 8, 16, 80, 24), (0, 0));
-        assert_eq!(pixel_a_celda((18.0, 26.0), 10, 8, 16, 80, 24), (1, 1));
-        assert_eq!(pixel_a_celda((3.0, 2.0), 10, 8, 16, 80, 24), (0, 0)); // dentro del margen
-        assert_eq!(pixel_a_celda((9999.0, 9999.0), 10, 8, 16, 80, 24), (79, 23)); // fuera: se recorta
+        assert_eq!(pixel_a_celda((10.0, 10.0), (10, 0), 8, 16, 80, 24), (0, 0));
+        assert_eq!(pixel_a_celda((18.0, 26.0), (10, 0), 8, 16, 80, 24), (1, 1));
+        assert_eq!(pixel_a_celda((3.0, 2.0), (10, 0), 8, 16, 80, 24), (0, 0)); // dentro del margen
+        assert_eq!(pixel_a_celda((9999.0, 9999.0), (10, 0), 8, 16, 80, 24), (79, 23)); // fuera: se recorta
     }
 
     #[test]
     fn celdas_restan_margen() {
-        assert_eq!(celdas(820, 532, 10, 8, 16), (100, 32));
-        assert_eq!(celdas(5, 5, 10, 8, 16), (1, 1));
+        assert_eq!(celdas(820, 532, (10, 0), 8, 16), (100, 32));
+        assert_eq!(celdas(828, 532, (10, 8), 8, 16), (100, 32)); // el hueco de la barra también se resta
+        assert_eq!(celdas(5, 5, (10, 0), 8, 16), (1, 1));
+        assert_eq!(pixel_a_celda((18.0, 10.0), (10, 8), 8, 16, 80, 24), (0, 0)); // el hueco no es columna
     }
 }
