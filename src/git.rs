@@ -120,6 +120,11 @@ impl App {
         if nueva {
             s.git_cwd = s.grid.cwd.clone();
         }
+        for e in &evs {
+            if let crate::grid::GridEvent::CommandDone { cmd, exit } = e {
+                self.historial_registrar(id, cmd, *exit);
+            }
+        }
         if hecho || nueva {
             self.git_pedir(id);
         }

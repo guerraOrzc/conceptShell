@@ -393,7 +393,7 @@ impl Grid {
     }
 
     // ¿La línea absoluta terminó por autowrap?
-    fn line_wrap(&self, abs: usize) -> bool {
+    pub fn line_wrap(&self, abs: usize) -> bool {
         let h = self.history.len();
         if abs < h { self.hwrap[abs] } else { self.wraps.get(abs - h).copied().unwrap_or(false) }
     }

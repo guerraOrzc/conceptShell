@@ -82,6 +82,7 @@ struct App {
     salir: bool,                          // se cerró el último panel: about_to_wait cierra la app
     titulo_win: String,                   // último título puesto en la ventana
     mods: ModifiersState,
+    links: links::Estado,                     // enlace subrayado con Cmd y comando de editor pendiente
     ready: Option<Ready>, // se crea en `resumed`, cuando ya se puede abrir la ventana
     tecla:Option<Instant>,
     mouse_pos: (f64, f64),
@@ -91,7 +92,9 @@ struct App {
     ai: ai::Ai,
     ai_panel: aipanel::Panel,
     ai_tick: Instant, // próximo redibujo para animar "Thinking…"
+    pr: pr::Pr,              // `gh pr view` de fondo (⌘⇧P)
     git: git::Refresh,       // `git status` de fondo por panel
+    hist_cmds: Vec<String>, // comandos del overlay "historial", alineados con sus filas
     proyectos: Vec<std::path::PathBuf>, // rutas del lanzador, alineadas con las filas del overlay "proyectos"
     overlay: overlay::Overlay, // popup genérico de lista (lanzador, historial…)
     cfg_mtime: Option<std::time::SystemTime>, // fecha del config cuando se cargó: al volver el foco, si cambió se recarga
@@ -191,6 +194,7 @@ impl App {
         r.font.accent = self.cfg.accent;
         r.font.hl.configurar(&self.cfg.highlights, self.cfg.highlight_defaults);
         r.font.hl.cmd = self.cfg.cmd_colors();
+        r.font.link_underline = self.cfg.link_underline;
         r.font.set_px(self.size * scale as f32);
         r.font.pad = (self.cfg.padding as f64 * scale).round() as usize;
         r.font.gap = (GAP_LOGICO * scale).round() as usize;
@@ -242,7 +246,7 @@ impl App {
             eprintln!("config: {m}");
         }
         if self.status_height == 0 && self.ready.is_some() {
-            let filas = msgs.iter().map(|m| overlay::Fila { label: m.clone(), hint: String::new() }).collect();
+            let filas = msgs.iter().map(|m| overlay::Fila { label: m.clone(), ..Default::default() }).collect();
             self.overlay.abrir("config", "Config", filas, false);
         }
         self.aviso = Some((msgs.join(" · "), error, Instant::now() + Duration::from_secs(AVISO_SEG)));
@@ -469,7 +473,9 @@ impl App {
             }
         }
         self.git_recoger();
+        self.pr_recoger();
         self.claude_listo();
+        self.editor_listo();
         self.actualizar_titulo();
         dbg(format_args!("pump bytes={total} dur={:?}", t_ev.elapsed()));
     }
@@ -516,6 +522,7 @@ impl ApplicationHandler<()> for App {
         font.accent = self.cfg.accent;
         font.hl.configurar(&self.cfg.highlights, self.cfg.highlight_defaults);
         font.hl.cmd = self.cfg.cmd_colors();
+        font.link_underline = self.cfg.link_underline;
         self.ready = Some(Ready { window, gpu, font });
         if self.tabs.is_empty() {
             self.new_tab();
@@ -559,6 +566,13 @@ impl ApplicationHandler<()> for App {
                 self.redraw();
             }
             next = Some(next.map_or(hasta, |n| n.min(hasta)));
+        }
+        // editor de terminal esperando al shell de su panel: igual que `claude`
+        if let Some((_, hasta, _)) = &self.links.pendiente {
+            if Instant::now() >= *hasta {
+                self.redraw();
+            }
+            next = Some(next.map_or(*hasta, |n| n.min(*hasta)));
         }
         // el aviso caduca: un despertar justo al vencer
         if let Some((_, _, hasta)) = &self.aviso {
@@ -622,7 +636,10 @@ impl ApplicationHandler<()> for App {
                 self.redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.aplicar_fuente(scale_factor),
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.actualizar_hover();
+            }
             WindowEvent::Resized(_) => {
                 self.relayout();
                 self.redraw();
@@ -645,6 +662,7 @@ impl ApplicationHandler<()> for App {
                 let antes = self.mouse_pos.1;
                 self.mouse_pos = (position.x, position.y);
                 self.mouse_divisor();
+                self.actualizar_hover();
                 let bar = self.tab_bar_height as f64;
                 if bar > 0.0 && (antes < bar || position.y < bar) {
                     self.redraw(); // resalta la pestaña bajo el mouse
@@ -678,6 +696,8 @@ impl ApplicationHandler<()> for App {
                     s.grid.focused = win_focus && id == foco; // sin foco: cursor hueco
                     // varios paneles y ventana activa: el texto de los que no tienen foco se apaga (se redibuja todo cada frame, no hay filas sucias que marcar)
                     s.grid.dim = if paneles.len() > 1 && win_focus && id != foco { (dim * 100.0).round() as u32 } else { 0 };
+                    r.font.hover = self.links.hover.as_ref().filter(|h| h.0 == id).map_or_else(Vec::new, |h| h.1.clone());
+                    r.font.cwd = s.cwd();
                     r.font.draw(&mut r.gpu.buf, size.width as usize, rect, &s.grid);
                 }
                 let titulos: Vec<String> = self.tabs.iter().map(|t| if self.claude.pane == Some(t.focus) { "✦ Claude".into() } else { self.sessions.get(&t.focus).map_or("conceptShell".into(), |s| s.titulo()) }).collect();
@@ -764,7 +784,9 @@ fn main() {
         ai: ai::Ai::new(&cfg, event_loop.create_proxy()),
         ai_panel: Default::default(),
         ai_tick: Instant::now(),
+        pr: pr::Pr::new(event_loop.create_proxy()),
         git: git::Refresh::new(event_loop.create_proxy()),
+        hist_cmds: Vec::new(),
         proyectos: Vec::new(),
         overlay: Default::default(),
         cfg_mtime: config::mtime(),
@@ -791,6 +813,7 @@ fn main() {
         barra_clic: None,
         titulo_win: "conceptShell".into(),
         mods: ModifiersState::empty(),
+        links: Default::default(),
         ready: None,
         tecla:None,
         mouse_pos: (0.0, 0.0),
@@ -1046,8 +1069,7 @@ impl App {
         let Some(pad) = self.ready.as_ref().map(|r| r.font.pad + r.font.gap) else { return };
         let sup = self.mods.super_key();
         // Cmd+clic sobre un enlace (OSC 8) lo abre; si no hay enlace sigue la selección de bloque de siempre
-        if sup && let Some(u) = self.enlace_en(id) {
-            links::abrir(&u);
+        if sup && self.abrir_destino(id) {
             return;
         }
         let s = self.sessions.get_mut(&id).unwrap();

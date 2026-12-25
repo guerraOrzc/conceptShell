@@ -94,7 +94,7 @@ fn filas(proyectos: Vec<PathBuf>, rec: &[(String, u64)], ahora: u64) -> (Vec<Pat
     let filas = v.iter().map(|(p, t)| {
         let nombre = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let partes: Vec<String> = rama(p).into_iter().chain(t.map(|t| format!("opened {}", hace(ahora, t)))).collect();
-        Fila { label: nombre, hint: partes.join(" · ") }
+        Fila { label: nombre, hint: partes.join(" · "), ..Default::default() }
     }).collect();
     (v.into_iter().map(|x| x.0).collect(), filas)
 }

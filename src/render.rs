@@ -63,9 +63,13 @@ pub struct Font {
     pub radio: usize, // radio de las esquinas de paleta / paneles flotantes, en píxeles físicos
     pub bg: u32,    // color de fondo del tema (también rellena el margen)
     pub accent: u32, // color de acento (pestaña activa, selección de paleta, divisor resaltado)
+    pub hover: Vec<(usize, usize, usize)>, // enlace bajo el puntero con Cmd en el panel que se dibuja: un tramo (línea absoluta, columnas [c0, c1)) por fila que ocupa
     clip: Option<Rect>, // mientras dibujamos un panel: nada se pinta fuera de este rectángulo
     emojis: HashMap<(char, usize), Option<Vec<u8>>>, // RGBA por (emoji, celdas de ancho); None = CoreText no lo tiene
     pub hl: crate::highlight::Highlighter, // resaltado de palabras clave (al dibujar)
+    pub subrayador: crate::links::Subrayador, // enlaces subrayados siempre (caché por contenido de fila)
+    pub link_underline: bool,
+    pub cwd: Option<std::path::PathBuf>, // carpeta del panel que se dibuja: resuelve las rutas relativas
     cache: HashMap<char, Glyph>, // rasterizar es caro: lo hacemos una vez por letra (así también se recuerda qué fuente la sirvió)
 }
 
@@ -80,7 +84,7 @@ impl Font {
             eprintln!("config: no pude cargar la fuente `{path}` ({e}); uso Menlo");
             load("/System/Library/Fonts/Menlo.ttc", 0).expect("no encuentro Menlo")
         });
-        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, escala: 1.0, radio: 0, bg: crate::grid::BG, accent: 0x8aa4ff, clip: None, emojis: HashMap::new(), hl: crate::highlight::Highlighter::new(), cache: HashMap::new() };
+        let mut f = Font { font, fallbacks: None, px, cw: 0, ch: 0, ly: 0, ascent: 0, line_height: 1.0, pad: 0, gap: 0, escala: 1.0, radio: 0, bg: crate::grid::BG, accent: 0x8aa4ff, hover: Vec::new(), clip: None, emojis: HashMap::new(), hl: crate::highlight::Highlighter::new(), subrayador: Default::default(), link_underline: true, cwd: None, cache: HashMap::new() };
         f.set_px(px);
         f
     }
@@ -133,12 +137,15 @@ impl Font {
         self.clip = Some(rect);
         let dfg = grid.default_fg();
         let cmdline = if grid.view == 0 { self.hl.cmdline(grid) } else { Vec::new() }; // lo que escribes en el prompt vivo: comando conocido / typo
+        let enlaces = if self.link_underline { self.subrayador.tramos(grid, self.cwd.as_deref()) } else { Vec::new() };
         for y in 0..grid.rows {
             let spans = if self.hl.activo(grid) { self.hl.fila(grid, y) } else { Vec::new() };
             for x in 0..grid.cols {
                 let cell = grid.cell_at(x, y);
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
                 let mut subrayado = cell.attrs & UNDERLINE != 0;
+                let perm = !enlaces.is_empty() && enlaces.iter().any(|&(a, c0, c1)| a == grid.abs_line(y) && (c0..c1).contains(&x)) || self.link_underline && !grid.is_alt() && grid.link_at(grid.abs_line(y), x).is_some();
+                let en_enlace = self.hover.iter().any(|&(a, c0, c1)| a == grid.abs_line(y) && (c0..c1).contains(&x));
                 if fg == dfg && !cmdline.is_empty() && !(grid.cursor_visible && (x, y) == (grid.cx, grid.cy)) && !grid.is_selected(grid.abs_line(y), x) && let Some((c, u)) = crate::highlight::tramo_en(&cmdline, grid.abs_line(y), x) {
                     (fg, subrayado) = (c, subrayado || u);
                 }
@@ -200,10 +207,10 @@ impl Font {
                         if i == 0 || i == self.ch - 1 { px.fill(self.accent) } else if let [a, .., b] = px { (*a, *b) = (self.accent, self.accent) }
                     }
                 }
-                if subrayado {
+                if subrayado || en_enlace || perm {
                     // línea de 1px cerca del fondo de la celda
                     if let Some(px) = buf.get_mut((oy + self.ch - self.ly - 2) * width + ox..(oy + self.ch - self.ly - 2) * width + (ox + self.cw).min(width)) {
-                        px.fill(fg);
+                        px.fill(if en_enlace { self.accent } else if subrayado { fg } else { mezcla(self.accent, bg, 50) });
                     }
                 }
             }
@@ -363,6 +370,7 @@ pub(crate) struct FilaV<'a> {
     pub tag: &'a str,
     pub label: &'a str,
     pub hint: &'a str,
+    pub color: Option<u32>, // tiñe el primer glifo de label y hint si es ✓ ✗ ● –
     pub marcas: &'a [usize], // posiciones (en caracteres) de la coincidencia, en acento
     pub sel: bool,
 }
@@ -424,7 +432,9 @@ impl Font {
         let texto: Vec<char> = cab.0.chars().collect();
         let texto = &texto[texto.len().saturating_sub((l.w.saturating_sub(2 * pl) / cw).saturating_sub(3))..];
         for (k, &c) in texto.iter().enumerate() {
-            self.draw_glyph(buf, width, c, (hx + k * cw, ty, 1), (if cab.1 { t.tenue } else { t.txt }, t.caja));
+            use crate::overlay::{AMARILLO, ROJO, VERDE};
+            let fg = match c { '✓' => VERDE, '✗' => ROJO, '●' => AMARILLO, _ if cab.1 => t.tenue, _ => t.txt };
+            self.draw_glyph(buf, width, c, (hx + k * cw, ty, 1), (fg, t.caja));
         }
         if cab.2 {
             let cx = hx + if cab.1 { 0 } else { texto.len() * cw };
@@ -446,13 +456,25 @@ impl Font {
             let max = (l.w.saturating_sub(2 * pl + tagw) / cw).saturating_sub(f.hint.chars().count() + 1);
             for (k, c) in f.label.chars().take(max).enumerate() {
                 let (x, marca) = (tx + tagw + k * cw, f.marcas.contains(&k));
-                self.draw_glyph(buf, width, c, (x, ry, 1), (if marca { self.accent } else { t.txt }, bg));
+                let fg = match f.color {
+                    Some(col) if k == 0 && "✓✗●–".contains(c) => col,
+                    _ if marca => self.accent,
+                    _ => t.txt,
+                };
+                self.draw_glyph(buf, width, c, (x, ry, 1), (fg, bg));
                 if marca {
                     self.draw_glyph(buf, width, c, (x + 1, ry, 1), (self.accent, bg));
                 }
             }
             let hint_x = (l.x + l.w).saturating_sub(pl + f.hint.chars().count() * cw);
-            self.linea(f.hint, buf, width, (hint_x, ry), (t.pista, bg));
+            match (f.color, f.hint.chars().next()) {
+                (Some(col), Some(m)) if "✓✗●–".contains(m) => {
+                    self.draw_glyph(buf, width, m, (hint_x, ry, 1), (col, bg));
+                    let resto = &f.hint[m.len_utf8()..];
+                    self.linea(resto, buf, width, (hint_x + cw, ry), (t.pista, bg));
+                }
+                _ => self.linea(f.hint, buf, width, (hint_x, ry), (t.pista, bg)),
+            }
         }
         // pie: atajos
         let (py, pie_h) = (l.y + l.h - ch * 3 / 2, ch * 3 / 2);
@@ -464,10 +486,11 @@ impl Font {
 
     pub fn draw_palette(&mut self, buf: &mut [u32], width: usize, height: usize, p: &crate::palette::Palette) {
         let l = self.pal_layout(width, height, p.filtered.len());
+        p.vis.set(l.vis);
         let items: Vec<_> = (p.scroll..p.filtered.len()).take(l.vis).map(|i| (i, p.item(i))).collect();
         let filas: Vec<FilaV> = items
             .iter()
-            .map(|(i, it)| FilaV { tag: if matches!(it.kind, crate::palette::Kind::Cmd) { "history" } else { "action" }, label: &it.label, hint: it.hint, marcas: &p.filtered[*i].1, sel: *i == p.selected })
+            .map(|(i, it)| FilaV { tag: match (&it.kind, it.hint) { (crate::palette::Kind::Cmd, "project") => "project", (crate::palette::Kind::Cmd, _) => "history", _ => "action" }, label: &it.label, hint: if it.hint == "project" { "" } else { it.hint }, color: None, marcas: &p.filtered[*i].1, sel: *i == p.selected })
             .collect();
         let cab = if p.query.is_empty() { ("Type to search commands…", true, true) } else { (p.query.as_str(), false, true) };
         self.dibujar_lista(buf, width, &l, cab, ("↑↓ move   enter insert   ⌘enter run   esc close", "⌘P"), &filas);

@@ -8,12 +8,21 @@ use winit::keyboard::{Key, NamedKey};
 
 pub const MAX_VIS: usize = 12;
 
+// Colores de marca (los mismos del resto de la UI: render.rs).
+pub const VERDE: u32 = 0x6fcf97;
+pub const ROJO: u32 = 0xf26d78;
+pub const AMARILLO: u32 = 0xe5c07b;
+pub const GRIS: u32 = 0x727985;
+
+#[derive(Default)]
 pub struct Fila {
     pub label: String,
     pub hint: String, // alineada a la derecha ("" = nada)
+    // shortcut: pinta solo el primer glifo del label y del hint si es ✓ ✗ ● –; subir si hace falta color en otras partes.
+    pub color: Option<u32>,
 }
 
-pub enum Out { None, Close, Pick(usize, bool) } // índice en `items`; bool = acción alternativa (Cmd+Enter)
+pub enum Out { None, Close, Refresh, Pick(usize, bool) } // índice en `items`; bool = acción alternativa (Cmd+Enter)
 
 #[derive(Default)]
 pub struct Overlay {
@@ -22,10 +31,12 @@ pub struct Overlay {
     pub title: String,
     pub items: Vec<Fila>,
     pub filtro: bool, // acepta texto para filtrar
+    pub recargable: bool, // `r` (sin filtro) o Cmd+R piden recargar: Out::Refresh
     pub query: String,
     pub shown: Vec<usize>, // índices de `items` que pasan el filtro, en orden
     pub selected: usize,   // posición dentro de `shown`
     pub scroll: usize,
+    pub vis: std::cell::Cell<usize>,
 }
 
 pub type Geom = crate::render::PalLayout;
@@ -36,11 +47,24 @@ impl Overlay {
         self.filtrar();
     }
 
+    // Cambia título y filas de un overlay ya abierto (resultado de un trabajo de fondo); conserva abierto y sin filtro.
+    pub fn reemplazar(&mut self, title: &str, items: Vec<Fila>) {
+        self.title = title.into();
+        self.items = items;
+        self.query.clear();
+        self.filtrar();
+    }
+
     fn filtrar(&mut self) {
         let mut v: Vec<(i32, usize)> = self.items.iter().enumerate().filter_map(|(i, it)| fuzzy(&self.query, &it.label).map(|(s, _)| (s, i))).collect();
         v.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), i));
         self.shown = v.into_iter().map(|(_, i)| i).collect();
         (self.selected, self.scroll) = (0, 0);
+    }
+
+    // Filas que caben de verdad (las fija el dibujo; con line_height alto o ventana baja son menos que MAX_VIS).
+    fn vis(&self) -> usize {
+        match self.vis.get() { 0 => MAX_VIS, v => v }
     }
 
     fn mover(&mut self, d: isize) {
@@ -51,8 +75,8 @@ impl Overlay {
         self.selected = (self.selected as isize + d).rem_euclid(n as isize) as usize;
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + MAX_VIS {
-            self.scroll = self.selected + 1 - MAX_VIS;
+        } else if self.selected >= self.scroll + self.vis() {
+            self.scroll = self.selected + 1 - self.vis();
         }
     }
 
@@ -70,6 +94,7 @@ impl Overlay {
                 self.query.pop();
                 self.filtrar();
             }
+            Key::Character(c) if self.recargable && c.eq_ignore_ascii_case("r") && !ctrl && (super_k || !self.filtro) => return Out::Refresh,
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("p") => self.mover(-1),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("n") => self.mover(1),
             _ => {
@@ -86,7 +111,7 @@ impl Overlay {
     }
 
     pub fn rueda(&mut self, lineas: isize) {
-        let max = self.shown.len().saturating_sub(MAX_VIS);
+        let max = self.shown.len().saturating_sub(self.vis());
         self.scroll = (self.scroll as isize + lineas).clamp(0, max as isize) as usize;
     }
 
@@ -109,11 +134,12 @@ impl Overlay {
 impl Font {
     pub fn draw_overlay(&mut self, buf: &mut [u32], width: usize, height: usize, o: &Overlay) {
         let g = o.geom(self.cw, self.ch, width, height);
+        o.vis.set(g.vis);
         let filas: Vec<FilaV> = (o.scroll..o.shown.len())
             .take(g.vis)
             .map(|pos| {
                 let it = &o.items[o.shown[pos]];
-                FilaV { tag: "", label: &it.label, hint: &it.hint, marcas: &[], sel: pos == o.selected }
+                FilaV { tag: "", label: &it.label, hint: &it.hint, color: it.color, marcas: &[], sel: pos == o.selected }
             })
             .collect();
         let cab = match (o.filtro, o.query.is_empty()) {
@@ -168,6 +194,11 @@ impl App {
         match out {
             Out::None => self.redraw(),
             Out::Close => self.cerrar_overlay(),
+            Out::Refresh => {
+                if self.overlay.id == "pr" {
+                    self.pr_view();
+                }
+            }
             Out::Pick(i, alt) => {
                 let id = self.overlay.id;
                 self.cerrar_overlay();
@@ -190,7 +221,7 @@ impl App {
 
     // Marcador de las funciones que aún no existen: abre un overlay de un renglón.
     pub fn pronto(&mut self, nombre: &str) {
-        let f = Fila { label: "Coming soon".into(), hint: String::new() };
+        let f = Fila { label: "Coming soon".into(), ..Default::default() };
         self.overlay.abrir("pronto", nombre, vec![f], false);
         self.redraw();
     }
@@ -213,7 +244,7 @@ mod tests {
 
     fn lista(n: usize) -> Overlay {
         let mut o = Overlay::default();
-        o.abrir("t", "Titulo", (0..n).map(|i| Fila { label: format!("item {i}"), hint: String::new() }).collect(), true);
+        o.abrir("t", "Titulo", (0..n).map(|i| Fila { label: format!("item {i}"), ..Default::default() }).collect(), true);
         o
     }
     fn char_key(c: &str) -> Key {
@@ -228,6 +259,16 @@ mod tests {
         assert!(matches!(o.tecla(&Key::Named(NamedKey::Enter), None, false, false), Out::Pick(2, false)));
         assert!(matches!(o.tecla(&Key::Named(NamedKey::Enter), None, true, false), Out::Pick(2, true))); // Cmd+Enter
         assert!(matches!(o.tecla(&Key::Named(NamedKey::Escape), None, false, false), Out::Close));
+    }
+
+    #[test]
+    fn scroll_sigue_a_las_filas_que_caben() {
+        let mut o = lista(20);
+        o.vis.set(5); // ventana baja: caben 5, no MAX_VIS
+        for _ in 0..6 {
+            o.tecla(&Key::Named(NamedKey::ArrowDown), None, false, false);
+        }
+        assert_eq!((o.selected, o.scroll), (6, 2));
     }
 
     #[test]
@@ -247,7 +288,7 @@ mod tests {
         o.rueda(100);
         assert_eq!(o.scroll, 18);
         let mut sin_filtro = Overlay::default();
-        sin_filtro.abrir("t", "x", vec![Fila { label: "a".into(), hint: "h".into() }], false);
+        sin_filtro.abrir("t", "x", vec![Fila { label: "a".into(), hint: "h".into(), ..Default::default() }], false);
         sin_filtro.tecla(&char_key("z"), Some("z"), false, false);
         assert!(sin_filtro.query.is_empty() && sin_filtro.shown == vec![0]); // sin filtro el texto no hace nada
     }

@@ -23,6 +23,7 @@ pub struct Config {
     pub claude_command: String,               // lo que se escribe en el panel de Claude (⌘⇧L)
     pub editor: Option<String>,               // por defecto $EDITOR
     pub accent: u32,        // color de acento (subrayado de la pestaña activa, selección de la paleta)
+    pub link_underline: bool, // subraya URLs y rutas existentes siempre, sin Cmd
     pub status_line: bool,  // línea de estado abajo (git, carpeta, código de salida, hora)
 }
 
@@ -59,6 +60,7 @@ impl Default for Config {
             claude_command: "claude".into(),
             editor: std::env::var("EDITOR").ok().filter(|e| !e.is_empty()),
             accent: 0x8aa4ff,
+            link_underline: true,
             status_line: true,
         }
     }
@@ -131,6 +133,7 @@ pub fn parse_avisos(text: &str) -> (Config, Vec<String>) {
             "ai_model" => !v.is_empty() && { c.ai_model = v.into(); true },
             "ai_effort" => ["low", "medium", "high", "xhigh", "max"].contains(&v) && { c.ai_effort = v.into(); true },
             "accent" => color(v).map(|x| c.accent = x).is_some(),
+            "link_underline" => v.parse().ok().map(|b| c.link_underline = b).is_some(),
             "status_line" => v.parse().ok().map(|b| c.status_line = b).is_some(),
             "ai_enabled" => v.parse().ok().map(|b| c.ai_enabled = b).is_some(),
             "highlight" => v.rsplit_once(" => ").and_then(|(re, col)| {

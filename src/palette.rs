@@ -50,7 +50,7 @@ const ACCIONES: &[(&str, &str, Act)] = &[
     ("Pull request / CI", "⌘⇧P", Act::PrView),
     ("Open Claude pane", "⌘⇧L", Act::ClaudePane),
     ("Send selection to Claude", "⌘⇧K", Act::SendToClaude),
-    ("Project history", "⌘⇧H", Act::History),
+    ("Project history", "⌘Y", Act::History),
     ("Git diff", "", Act::GitDiff),
     ("Save project layout", "", Act::SaveLayout),
 ];
@@ -70,7 +70,7 @@ pub fn atajo_nuevo(tecla: &str, shift: bool) -> Option<Act> {
         ("p", true) => Act::PrView,
         ("l", true) => Act::ClaudePane,
         ("k", true) => Act::SendToClaude,
-        ("h", true) => Act::History,
+        ("y", false) => Act::History, // ⌘Y como el historial de Safari; ⌘⇧H lo tapa macOS
         _ => return None,
     })
 }
@@ -85,6 +85,7 @@ pub struct Palette {
     pub filtered: Vec<(usize, Vec<usize>)>, // índice en `items` + posiciones (en chars) que coinciden
     pub selected: usize,
     pub scroll: usize,
+    pub vis: std::cell::Cell<usize>,
 }
 
 pub enum Out { None, Close, Run(Item, bool) } // bool = ejecutar (Cmd+Enter)
@@ -94,9 +95,10 @@ impl Palette {
         &self.items[self.filtered[i].0]
     }
 
-    pub fn abrir(&mut self, recientes: Vec<String>) {
+    // recientes: (comando, es del proyecto). Los del proyecto llevan el hint "project".
+    pub fn abrir(&mut self, recientes: Vec<(String, bool)>) {
         self.items = ACCIONES.iter().map(|&(l, h, a)| Item { label: l.into(), hint: h, kind: Kind::Action(a) }).collect();
-        self.items.extend(recientes.into_iter().map(|c| Item { label: c, hint: "", kind: Kind::Cmd }));
+        self.items.extend(recientes.into_iter().map(|(c, p)| Item { label: c, hint: if p { "project" } else { "" }, kind: Kind::Cmd }));
         self.open = true;
         self.query.clear();
         self.filtrar();
@@ -111,6 +113,11 @@ impl Palette {
         self.scroll = 0;
     }
 
+    // Filas que caben de verdad (las fija el dibujo; con line_height alto o ventana baja son menos que MAX_VIS).
+    fn vis(&self) -> usize {
+        match self.vis.get() { 0 => MAX_VIS, v => v }
+    }
+
     fn mover(&mut self, d: isize) {
         let n = self.filtered.len();
         if n == 0 {
@@ -119,8 +126,8 @@ impl Palette {
         self.selected = (self.selected as isize + d).rem_euclid(n as isize) as usize;
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + MAX_VIS {
-            self.scroll = self.selected + 1 - MAX_VIS;
+        } else if self.selected >= self.scroll + self.vis() {
+            self.scroll = self.selected + 1 - self.vis();
         }
     }
 
@@ -212,6 +219,14 @@ fn dedup(it: impl Iterator<Item = String>) -> Vec<String> {
     it.filter(|c| !c.is_empty() && seen.insert(c.clone())).collect()
 }
 
+// Orden final: esta sesión, luego el proyecto del panel, luego zsh; sin repetidos (gana la primera aparición).
+// El bool marca los que vienen del proyecto.
+fn unir(sesion: Vec<String>, proyecto: Vec<String>, zsh: Vec<String>) -> Vec<(String, bool)> {
+    let mut visto = HashSet::new();
+    let marcados = sesion.into_iter().map(|c| (c, false)).chain(proyecto.into_iter().map(|c| (c, true))).chain(zsh.into_iter().map(|c| (c, false)));
+    marcados.filter(|(c, _)| !c.is_empty() && visto.insert(c.clone())).collect()
+}
+
 // Solo lectura: las últimas ~1 MB del archivo alcanzan para 2000 entradas.
 fn leer_historial() -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -252,9 +267,8 @@ impl App {
             WindowEvent::KeyboardInput { event: k, .. } if !self.palette.open => {
                 let abre = k.state.is_pressed() && self.mods.super_key() && !self.mods.shift_key() && matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("p"));
                 if abre && !self.sess().exited {
-                    let mut rec = comandos_sesion(self.grid());
-                    rec.extend(leer_historial());
-                    self.palette.abrir(dedup(rec.into_iter()));
+                    let proyecto = self.sess().cwd().map(|c| crate::history::comandos_proyecto(&c, 200)).unwrap_or_default();
+                    self.palette.abrir(unir(comandos_sesion(self.grid()), proyecto, leer_historial()));
                     self.redraw();
                 }
                 abre
@@ -409,9 +423,20 @@ mod tests {
     }
 
     #[test]
+    fn unir_orden_y_dedup() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = unir(v(&["a", "b"]), v(&["c", "a", "d"]), v(&["d", "e", "c", "f"]));
+        let cmds: Vec<&str> = r.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(cmds, ["a", "b", "c", "d", "e", "f"]);
+        let marcas: Vec<bool> = r.iter().map(|x| x.1).collect();
+        assert_eq!(marcas, [false, false, true, true, false, false]); // "a" queda como sesión
+        assert!(unir(vec![], vec![], vec![]).is_empty());
+    }
+
+    #[test]
     fn filtro_mantiene_acciones_y_comandos() {
         let mut p = Palette::default();
-        p.abrir(vec!["cargo test".into(), "ls".into()]);
+        p.abrir(vec![("cargo test".into(), false), ("ls".into(), true)]);
         assert_eq!(p.filtered.len(), ACCIONES.len() + 2);
         assert_eq!(p.item(0).label, "Copy"); // sin consulta: acciones primero
         p.query = "cop".into();
@@ -421,5 +446,21 @@ mod tests {
         p.filtrar();
         assert_eq!(p.filtered.len(), 1);
         assert_eq!(p.item(0).kind, Kind::Cmd);
+    }
+
+    #[test]
+    fn mover_no_salta_filas_y_la_elegida_siempre_se_ve() {
+        let mut p = Palette::default();
+        p.abrir((0..40).map(|i| (format!("c{i}"), false)).collect());
+        p.vis.set(6); // line_height alto: caben 6, no MAX_VIS
+        let n = p.filtered.len();
+        for paso in [1isize, -1] {
+            for _ in 0..2 * n {
+                let antes = p.selected;
+                p.mover(paso);
+                assert_eq!(p.selected, (antes as isize + paso).rem_euclid(n as isize) as usize); // exactamente una fila
+                assert!(p.selected >= p.scroll && p.selected < p.scroll + 6, "oculta: sel {} scroll {}", p.selected, p.scroll);
+            }
+        }
     }
 }
